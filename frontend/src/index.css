@@ -139,6 +139,32 @@ body {
     padding-top: 0.5rem !important;
     padding-bottom: 0.5rem !important;
   }
+
+  .led-mini-deck-collapsed {
+    padding-top: 0.25rem !important;
+    padding-bottom: 0.25rem !important;
+  }
+
+  .led-mini-deck-expanded {
+    padding-top: 0.25rem !important;
+    padding-bottom: 0.25rem !important;
+  }
+
+  .led-mini-deck-expanded .led-mini-btn {
+    min-height: 30px !important;
+    padding-top: 0.25rem !important;
+    padding-bottom: 0.25rem !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 
