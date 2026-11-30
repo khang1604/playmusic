@@ -19,6 +19,7 @@ export interface DeckSummary {
   color: StageColor;
   status: PlaybackStatus;
   hasAudio: boolean;
+  durationSeconds?: number;
   remainingSeconds: number;
   volume: number;
   isMuted: boolean;

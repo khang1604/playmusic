@@ -361,6 +361,11 @@ export class AudioEngine {
     }
   }
 
+  public restart(slotId: number, fadeMs = 0, options?: { source?: PlayTriggerSource }) {
+    this.stop(slotId, 0);
+    this.play(slotId, fadeMs, options);
+  }
+
   public setExclusiveMode(enabled: boolean) {
     this.exclusiveMode = enabled;
     logger.info(`Exclusive mode set to: ${enabled}`);
@@ -531,14 +536,18 @@ export class AudioEngine {
   public getDeckSummaries(slots: readonly DeckSlotConfig[]): DeckSummary[] {
     return slots.map((slot) => {
       const channel = this.channels.get(slot.id);
+      const durationSeconds = channel?.buffer
+        ? Math.round(channel.buffer.duration * 100) / 100
+        : Math.max(0, Math.round((slot.durationSeconds || 0) * 100) / 100);
+
       let remainingSeconds = 0;
       if (channel?.buffer) {
         const state = this.getRuntimeState(channel);
         remainingSeconds = Math.round(state.remainingTime * 100) / 100;
-      } else if (slot.durationSeconds > 0) {
+      } else if (durationSeconds > 0) {
         remainingSeconds = Math.max(
           0,
-          Math.round((slot.durationSeconds - slot.cueInSeconds) * 100) / 100
+          Math.round((durationSeconds - slot.cueInSeconds) * 100) / 100
         );
       }
       return {
@@ -548,6 +557,7 @@ export class AudioEngine {
         color: slot.color,
         status: channel ? channel.status : "idle",
         hasAudio: Boolean(channel?.buffer || slot.fileName),
+        durationSeconds,
         remainingSeconds,
         volume: slot.volume,
         isMuted: slot.isMuted,

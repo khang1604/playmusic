@@ -1,26 +1,22 @@
 # PLAYMUSIC - PROJECT PROGRESS & MILESTONES
 
-### Session Status [2026-11-29]
-- **Task:** EventLink v1 Bridge Integration (`feat/eventlink-bridge`) | **State:** Completed & Verified
+### Session Status [2026-11-30]
+- **Task:** Minimalist EventLink v1 Bridge & `EcosystemStatusCard` Refinement (`feat/eventlink-bridge`) | **State:** Completed & Verified
 - **Active Directory:** `C:\Project\playmusic`
 - **Target OS:** Ubuntu 24.04 / 26.04 LTS & Windows 10/11 (Tauri v2)
 
 ### EventLink Ecosystem Deliverables (`feat/eventlink-bridge`)
-- [x] **Backward-Compatible Schema Extensions (`frontend/src/types/schemas.ts`):**
-  - Added optional `linkedLedAction` (`cue` / `trigger` / `blackout`, `activate` / `toggle`) and `isPinnedToMiniDeck` (`default(false)`) to `DeckSlotSchema` while preserving 100% compatibility with existing PlayMusic v1/v2 `.json` presets.
-- [x] **Dedicated Auto-Ducking Audio Node (`frontend/src/features/audio/audioEngine.ts`):**
-  - Inserted `duckGain: GainNode` between `masterGain` and post-master stereo splitter/destination so `setDuckRatio(ratio, fadeMs)` smoothly ramps background audio via `linearRampToValueAtTime` without mutating the operator's `masterVolume` fader state.
-  - Added `getDuckRatio()`, `getDeckSummaries(slots)` (zero `AudioBuffer` references, preserving Zero Render Waterfall), and local-vs-remote playback source tracking (`subscribeSlotStarted`) to prevent cross-app command feedback loops.
-- [x] **Real-Time EventLink Bridge (`frontend/src/features/eventlink/`):**
-  - Implemented `eventlinkStore.ts` (`useSyncExternalStore` external store so 30 `DeckCard`s never re-render on incoming `ledstage.snapshot` ticks; PIN stored in session memory only).
-  - Implemented `eventlinkDispatcher.ts` & `useEventLinkBridge.ts` supporting Tauri IPC (`configure_eventlink`, `send_eventlink_message`, `eventlink://message`) with automatic WebSocket fallback (`EventLinkBrowserClient` on `ws://127.0.0.1:45720/ws` or LAN `host:port` + PIN), 64KB frame & Zod validation via `@event-suite/protocol`, throttled `playmusic.snapshot` publishing (`>=120ms`), incoming `audio.deck.command` / `audio.duck.command` / `audio.panic.command`, and outgoing `led.*` commands.
-- [x] **100% Vietnamese Cross-App Stage Controls (`LedMiniDeck.tsx`, `LedConnectionModal.tsx`, `EditSlotModal.tsx`):**
-  - Smart-collapsing `LedMiniDeck` (`"LEDStage: Chưa kết nối"` + `"Cài đặt kết nối"` when disconnected; `"Đang chiếu: <tiết mục>"`, `"Chuyển cảnh LED"`, `"Logo chờ"`, up to 4 Quick Triggers, and separated `"Tắt đen"` when connected), optimized for `1366x768` (`max-height: 740px`) laptop viewports.
-  - Added Vietnamese controls in `EditSlotModal.tsx` for `"Ghim lên bảng điều khiển nhanh LEDStage"` and `"Liên kết lệnh màn LED khi phát ô nhạc này"`.
-- [x] **Tauri Rust Desktop Runtime (`src-tauri/src/eventlink_bridge.rs`, `main.rs`, `Cargo.toml`):**
-  - Integrated `eventlink-rs` auto-hub/client peer with `configure_eventlink`, `send_eventlink_message`, and `get_eventlink_status` commands emitting `eventlink://message` to the WebView.
-- [x] **Automated Unit Tests & Graphify (`frontend/src/__tests__/eventlinkBridge.test.ts`):**
-  - 6/6 Vitest unit tests passing (`npm test`), `tsc -b && vite build` green, and `graphify-out` updated.
+- [x] **Backward-Compatible Schema Extensions (`frontend/src/types/schemas.ts`, `types/index.ts`):**
+  - Preserved optional `linkedLedAction` and `isPinnedToMiniDeck` (`default(false)`) in `DeckSlotSchema` for 100% compatibility with existing `.json` presets, and added `durationSeconds` to `DeckSummary`.
+- [x] **AudioEngine Auto-Ducking, Atomic Restart & Master Clock Summaries (`frontend/src/features/audio/audioEngine.ts`):**
+  - Dedicated `duckGain: GainNode` (`setDuckRatio` via `linearRampToValueAtTime` without mutating `masterVolume`), atomic `restart(slotId, fadeMs)` from `cueInSeconds`, and `getDeckSummaries(slots)` exposing `durationSeconds` + `remainingSeconds` (zero `AudioBuffer` references).
+- [x] **Streamlined 1-Way Localhost EventLink Bridge (`frontend/src/features/eventlink/`):**
+  - Auto-connects to `ws://127.0.0.1:45720/ws` (`EventLinkBrowserClient`) or Tauri IPC (`configure_eventlink`, `send_eventlink_message`, `eventlink://message`), publishes `playmusic.snapshot` throttled `~120ms` during playback AND immediately on `subscribeSlotStarted` / `subscribeTrackEnded` (for instant `HẾT NHẠC` detection in `LEDStage`), and executes `audio.deck.command` (`play/pause/stop/toggle/restart`), `audio.duck.command`, and `audio.panic.command`.
+- [x] **Clean PlayMusic v2.0.0 UI + Single `EcosystemStatusCard` (`MasterConsole.tsx`, `EcosystemStatusCard.tsx`):**
+  - Removed top `LedMiniDeck` & `LedConnectionModal`; restored `DeckCard.tsx` and `EditSlotModal.tsx` 100% to clean PlayMusic v2.0.0 UI.
+  - Added compact `EcosystemStatusCard` right under `TRẠNG THÁI` in `MasterConsole` (`LEDStage: Kết nối` / `Chưa kết nối`, loaded audio count, and `↻` reconnect button, compact-safe at `max-height: 740px`).
+- [x] **Tauri Rust Desktop Runtime & Automated Tests:**
+  - Integrated `eventlink-rs` in `src-tauri/src/eventlink_bridge.rs` & `main.rs`, 6/6 Vitest tests passing (`npm test`), `tsc -b && vite build` green, and `graphify-out` updated.
 
 ### Session Status [2026-11-27]
 - **Task:** Release v2.0.0 - Playlist Auto-Next Queue & Keypress Slot Sorting | **State:** Released

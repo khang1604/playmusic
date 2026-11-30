@@ -8,9 +8,7 @@ import {
   Clock,
   Settings,
   ListPlus,
-  ListChecks,
-  Pin,
-  Tv
+  ListChecks
 } from "lucide-react";
 import { audioEngine } from "../../features/audio/audioEngine";
 import { EditSlotModal } from "../modals/EditSlotModal";
@@ -322,22 +320,6 @@ export const DeckCard: React.FC<DeckCardProps> = ({
                 title={`Vị trí #${playlistOrder} trong Playlist phát nối tiếp`}
               >
                 PL#{playlistOrder}
-              </span>
-            )}
-            {config.isPinnedToMiniDeck && (
-              <span
-                className="p-1 rounded bg-cyan-950/90 text-cyan-300 border border-cyan-500/40"
-                title="Đã ghim lên bảng điều khiển nhanh LEDStage"
-              >
-                <Pin className="w-3 h-3" />
-              </span>
-            )}
-            {config.linkedLedAction && (
-              <span
-                className="p-1 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-500/40"
-                title="Đã liên kết lệnh màn hình LED khi phát ô nhạc này"
-              >
-                <Tv className="w-3 h-3" />
               </span>
             )}
           </div>

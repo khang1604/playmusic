@@ -140,20 +140,9 @@ body {
     padding-bottom: 0.5rem !important;
   }
 
-  .led-mini-deck-collapsed {
-    padding-top: 0.25rem !important;
-    padding-bottom: 0.25rem !important;
-  }
-
-  .led-mini-deck-expanded {
-    padding-top: 0.25rem !important;
-    padding-bottom: 0.25rem !important;
-  }
-
-  .led-mini-deck-expanded .led-mini-btn {
-    min-height: 30px !important;
-    padding-top: 0.25rem !important;
-    padding-bottom: 0.25rem !important;
+  .master-console-aside .ecosystem-status-card {
+    padding-top: 0.3125rem !important;
+    padding-bottom: 0.3125rem !important;
   }
 }
 

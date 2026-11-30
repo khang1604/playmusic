@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import {
   DEFAULT_EVENTLINK_HOST,
+  DEFAULT_EVENTLINK_PORT,
   EVENTLINK_PROTOCOL_VERSION,
   EventLinkBrowserClient,
   encodeEventLinkFrame,
@@ -11,7 +12,6 @@ import type { DeckSlotConfig } from "../../types";
 import { logger } from "../../utils/logger";
 import { eventLinkStore, useEventLinkState } from "./eventlinkStore";
 import {
-  buildLinkedLedCommand,
   buildPlayMusicSnapshot,
   dispatchIncomingEventLinkMessage
 } from "./eventlinkDispatcher";
@@ -55,7 +55,7 @@ export function useEventLinkBridge({
   onRemoteStopTrigger,
   onRemotePanic
 }: UseEventLinkBridgeParams): void {
-  const { config } = useEventLinkState();
+  const { reconnectNonce } = useEventLinkState();
   const peerIdRef = useRef<string>(createPeerId());
   const eventNameRef = useRef(eventName);
   eventNameRef.current = eventName;
@@ -123,28 +123,19 @@ export function useEventLinkBridge({
       scheduleSnapshotPublish(false);
     });
 
-    const unsubSlotStarted = audioEngine.subscribeSlotStarted((slotId, source) => {
+    const unsubSlotStarted = audioEngine.subscribeSlotStarted(() => {
       scheduleSnapshotPublish(true);
-      if (source !== "local") return;
+    });
 
-      const slot = slotsRef.current.find((item) => item.id === slotId);
-      if (!slot?.linkedLedAction) return;
-
-      const command = buildLinkedLedCommand(
-        slot.linkedLedAction,
-        eventLinkStore.getState().ledStageSnapshot
-      );
-      if (command) {
-        eventLinkStore.sendCommand(command);
-        logger.info(`Sent linked LED command for slot #${slotId}`, {
-          type: command.type
-        });
-      }
+    const unsubTrackEnded = audioEngine.subscribeTrackEnded(() => {
+      // Immediate publish so LEDStage instantly detects HẾT NHẠC when a paired song ends naturally
+      scheduleSnapshotPublish(true);
     });
 
     return () => {
       unsubEngine();
       unsubSlotStarted();
+      unsubTrackEnded();
       if (throttleTimerRef.current) {
         clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
@@ -154,21 +145,11 @@ export function useEventLinkBridge({
   }, []);
 
   useEffect(() => {
-    if (!config.enabled) {
-      eventLinkStore.setCommandSender(null);
-      eventLinkStore.setState({
-        transportStatus: "disconnected",
-        ledStageConnected: false,
-        ledStageSnapshot: null
-      });
-      return;
-    }
-
     let disposed = false;
     let browserClient: EventLinkBrowserClient | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let tauriUnlisten: (() => void) | null = null;
-    let hadLedStageSnapshot = false;
+    let hadLedStagePeer = false;
 
     const handleIncomingPayload = (rawFrame: unknown) => {
       if (disposed) return;
@@ -181,38 +162,28 @@ export function useEventLinkBridge({
         onRemotePanic: callbacksRef.current.onRemotePanic
       });
 
-      if (result.kind === "auth_result") {
-        if (result.success) {
-          eventLinkStore.setState({
-            transportStatus: "connected",
-            authError: null
-          });
-          scheduleSnapshotPublish(true);
-        } else {
-          eventLinkStore.setState({
-            transportStatus: "auth_failed",
-            authError: result.message || "Sai mã PIN kết nối mạng LAN",
-            ledStageConnected: false,
-            ledStageSnapshot: null
-          });
-        }
+      if (result.kind === "auth_result" && result.success) {
+        eventLinkStore.setState({ transportStatus: "connected" });
+        scheduleSnapshotPublish(true);
         return;
       }
 
       if (result.kind === "peer_hello" && result.role === "ledstage") {
-        eventLinkStore.setState({ ledStageConnected: true });
+        hadLedStagePeer = true;
+        eventLinkStore.setState({
+          transportStatus: "connected",
+          ledStageConnected: true
+        });
         scheduleSnapshotPublish(true);
         return;
       }
 
       if (result.kind === "ledstage_snapshot") {
-        const isFirstSnapshot = !hadLedStageSnapshot;
-        hadLedStageSnapshot = true;
+        const isFirstSnapshot = !hadLedStagePeer;
+        hadLedStagePeer = true;
         eventLinkStore.setState({
           transportStatus: "connected",
-          authError: null,
-          ledStageConnected: true,
-          ledStageSnapshot: result.snapshot
+          ledStageConnected: true
         });
         if (isFirstSnapshot) {
           scheduleSnapshotPublish(true);
@@ -235,55 +206,33 @@ export function useEventLinkBridge({
     };
 
     const startWebSocketClient = () => {
-      const targetHost =
-        config.mode === "local" ? DEFAULT_EVENTLINK_HOST : config.host;
       browserClient = new EventLinkBrowserClient({
         peerId: peerIdRef.current,
         appName: "PlayMusic Studio",
         role: "playmusic",
         version: EVENTLINK_PROTOCOL_VERSION,
         capabilities: PLAYMUSIC_CAPABILITIES,
-        host: targetHost,
-        port: config.port,
-        pin: config.mode === "lan" && config.pin ? config.pin : undefined,
+        host: DEFAULT_EVENTLINK_HOST,
+        port: DEFAULT_EVENTLINK_PORT,
         autoReconnect: true,
         onMessage: (message) => handleIncomingPayload(message),
-        onStateChange: (connState, detail) => {
+        onStateChange: (connState) => {
           if (disposed) return;
           if (connState === "connected") {
-            eventLinkStore.setState({
-              transportStatus: "connected",
-              authError: null
-            });
+            eventLinkStore.setState({ transportStatus: "connected" });
             scheduleSnapshotPublish(true);
-          } else if (connState === "locked") {
-            hadLedStageSnapshot = false;
-            eventLinkStore.setState({
-              transportStatus: "auth_failed",
-              authError: detail || "Đã khóa tạm thời do nhập sai mã PIN quá số lần quy định",
-              ledStageConnected: false,
-              ledStageSnapshot: null
-            });
           } else if (connState === "connecting" || connState === "authenticating") {
             eventLinkStore.setState({ transportStatus: "connecting" });
-          } else if (connState === "disconnected") {
-            hadLedStageSnapshot = false;
-            const prevStatus = eventLinkStore.getState().transportStatus;
+          } else {
+            hadLedStagePeer = false;
             eventLinkStore.setState({
-              transportStatus:
-                prevStatus === "auth_failed" ? "auth_failed" : "disconnected",
-              ledStageConnected: false,
-              ledStageSnapshot: null
+              transportStatus: "disconnected",
+              ledStageConnected: false
             });
           }
         }
       });
 
-      const sendViaClient = (message: EventLinkMessage) => {
-        browserClient?.send(message);
-      };
-
-      eventLinkStore.setCommandSender(sendViaClient);
       publishNowRef.current = () => {
         if (!browserClient?.isConnected()) return;
         const snapshot = buildPlayMusicSnapshot({
@@ -323,11 +272,11 @@ export function useEventLinkBridge({
 
         await invoke("configure_eventlink", {
           config: {
-            enabled: config.enabled,
-            mode: config.mode,
-            host: config.mode === "local" ? DEFAULT_EVENTLINK_HOST : config.host,
-            port: config.port,
-            pin: config.mode === "lan" && config.pin ? config.pin : null
+            enabled: true,
+            mode: "local",
+            host: DEFAULT_EVENTLINK_HOST,
+            port: DEFAULT_EVENTLINK_PORT,
+            pin: null
           }
         });
 
@@ -342,7 +291,6 @@ export function useEventLinkBridge({
           });
         };
 
-        eventLinkStore.setCommandSender(sendOverTauri);
         publishNowRef.current = () => {
           const snapshot = buildPlayMusicSnapshot({
             eventName: eventNameRef.current,
@@ -353,10 +301,7 @@ export function useEventLinkBridge({
           sendOverTauri(snapshot);
         };
 
-        eventLinkStore.setState({
-          transportStatus: "connected",
-          authError: null
-        });
+        eventLinkStore.setState({ transportStatus: "connected" });
         scheduleSnapshotPublish(true);
 
         heartbeatTimer = setInterval(() => {
@@ -381,12 +326,11 @@ export function useEventLinkBridge({
 
     return () => {
       disposed = true;
-      eventLinkStore.setCommandSender(null);
       publishNowRef.current = () => {};
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       tauriUnlisten?.();
       browserClient?.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.enabled, config.mode, config.host, config.port, config.pin]);
+  }, [reconnectNonce]);
 }

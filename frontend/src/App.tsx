@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { UploadCloud, Music, RotateCcw, AlertTriangle } from "lucide-react";
 import { DeckCard } from "./components/deck/DeckCard";
-import { LedMiniDeck } from "./components/controls/LedMiniDeck";
 import { MasterConsole } from "./components/controls/MasterConsole";
 import { audioEngine } from "./features/audio/audioEngine";
 import { useEventLinkBridge } from "./features/eventlink/useEventLinkBridge";
@@ -1185,7 +1184,8 @@ export const App: React.FC = () => {
       keymap: s.keymap,
       hasAudio: Boolean(s.fileName)
     }));
-  const hasAnyLoadedAudio = slots.some((s) => Boolean(s.fileName));
+  const loadedSlotsCount = slots.filter((s) => Boolean(s.fileName)).length;
+  const hasAnyLoadedAudio = loadedSlotsCount > 0;
 
   return (
     <div
@@ -1262,34 +1262,31 @@ export const App: React.FC = () => {
 
       {/* Main Workspace: Left Responsive Launchpad Grid + Right Master Mixer Column */}
       <div className="flex flex-1 overflow-hidden min-h-0 min-w-0">
-        {/* Left/Center Column: Smart-Collapsing LEDStage MiniDeck + Launchpad Grid */}
-        <div className="flex flex-col flex-1 overflow-hidden min-h-0 min-w-0">
-          <LedMiniDeck />
-          <main className="launchpad-container flex-1 p-2.5 sm:p-3 overflow-y-auto min-h-0 min-w-0">
-            <div className="launchpad-grid max-w-[1920px] mx-auto">
-              {slots.map((slot) => (
-                <DeckCard
-                  key={`${sessionKey}-${slot.id}`}
-                  config={slot}
-                  fadeDurationMs={fadeDurationMs}
-                  playlistOrder={playlistOrderMap.get(slot.id) ?? null}
-                  isPlaylistCurrent={
-                    playlist.isPlaylistActive && playlist.activePlaylistSlotId === slot.id
-                  }
-                  onTogglePlaylist={() => playlist.toggleSlotInPlaylist(slot.id)}
-                  onTriggerPlay={playlist.notifyManualSlotTrigger}
-                  onTriggerStop={playlist.notifyManualSlotStop}
-                  onUpdateConfig={(updated) => handleUpdateSlot(slot.id, updated)}
-                  onBatchDropFiles={(startId, files) => {
-                    const idx = slots.findIndex((s) => s.id === startId);
-                    handleBatchLoadFiles(idx >= 0 ? idx : 0, files);
-                  }}
-                  onDeleteSlot={handleDeleteSlot}
-                />
-              ))}
-            </div>
-          </main>
-        </div>
+        {/* Left/Center Launchpad Grid: Option A Container Query auto-responsive (1 to 5 cols) */}
+        <main className="launchpad-container flex-1 p-2.5 sm:p-3 overflow-y-auto min-h-0 min-w-0">
+          <div className="launchpad-grid max-w-[1920px] mx-auto">
+            {slots.map((slot) => (
+              <DeckCard
+                key={`${sessionKey}-${slot.id}`}
+                config={slot}
+                fadeDurationMs={fadeDurationMs}
+                playlistOrder={playlistOrderMap.get(slot.id) ?? null}
+                isPlaylistCurrent={
+                  playlist.isPlaylistActive && playlist.activePlaylistSlotId === slot.id
+                }
+                onTogglePlaylist={() => playlist.toggleSlotInPlaylist(slot.id)}
+                onTriggerPlay={playlist.notifyManualSlotTrigger}
+                onTriggerStop={playlist.notifyManualSlotStop}
+                onUpdateConfig={(updated) => handleUpdateSlot(slot.id, updated)}
+                onBatchDropFiles={(startId, files) => {
+                  const idx = slots.findIndex((s) => s.id === startId);
+                  handleBatchLoadFiles(idx >= 0 ? idx : 0, files);
+                }}
+                onDeleteSlot={handleDeleteSlot}
+              />
+            ))}
+          </div>
+        </main>
 
         {/* Right Master Mixer Console Strip */}
         <MasterConsole
@@ -1299,6 +1296,7 @@ export const App: React.FC = () => {
           onFadeDurationChange={setFadeDurationMs}
           activeCount={activeCount}
           totalSlots={slots.length}
+          loadedSlotsCount={loadedSlotsCount}
           exclusiveMode={exclusiveMode}
           onToggleExclusiveMode={handleToggleExclusiveMode}
           onPanicStop={handlePanicStop}

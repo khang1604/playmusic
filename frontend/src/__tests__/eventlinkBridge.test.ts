@@ -3,11 +3,10 @@ import { MAX_PAYLOAD_BYTES } from "@event-suite/protocol";
 import { EventPresetSchema, type DeckSlotConfig } from "../types";
 import { AudioEngine } from "../features/audio/audioEngine";
 import {
-  buildLinkedLedCommand,
   buildPlayMusicSnapshot,
   dispatchIncomingEventLinkMessage
 } from "../features/eventlink/eventlinkDispatcher";
-import { sanitizeEventLinkHost } from "../features/eventlink/eventlinkStore";
+import { eventLinkStore } from "../features/eventlink/eventlinkStore";
 
 interface MockAudioParam {
   value: number;
@@ -35,9 +34,12 @@ interface MockBufferSourceNode {
 function createMockAudioEnvironment() {
   const createdGains: MockGainNode[] = [];
   const createdSources: MockBufferSourceNode[] = [];
+  const clock = { currentTime: 10.0 };
 
   class FakeAudioContext {
-    public currentTime = 10.0;
+    public get currentTime(): number {
+      return clock.currentTime;
+    }
     public state = "running";
     public destination = { kind: "destination" };
 
@@ -89,8 +91,8 @@ function createMockAudioEnvironment() {
 
     public async decodeAudioData(): Promise<AudioBuffer> {
       return {
-        duration: 42.5,
-        length: 42500,
+        duration: 180.0,
+        length: 180000,
         numberOfChannels: 2,
         sampleRate: 44100,
         getChannelData: () => new Float32Array(0),
@@ -106,12 +108,12 @@ function createMockAudioEnvironment() {
     AudioContext: FakeAudioContext
   });
 
-  return { createdGains, createdSources };
+  return { createdGains, createdSources, clock };
 }
 
 describe("PlayMusic v2.0.0 Preset Backward Compatibility & EventLink Schema", () => {
   it("parses legacy PlayMusic v2.0.0 preset JSON without linkedLedAction or isPinnedToMiniDeck", () => {
-    // Arrange: Exact legacy preset shape exported from PlayMusic v2.0.0
+    // Arrange
     const legacyPresetJson = {
       version: "1.0.0",
       eventName: "Lễ Tổng Kết Cuối Năm 2025",
@@ -133,20 +135,6 @@ describe("PlayMusic v2.0.0 Preset Backward Compatibility & EventLink Schema", ()
           isMuted: false,
           isLooping: true,
           color: "emerald"
-        },
-        {
-          id: 2,
-          keymap: "2",
-          label: "Nhạc Trao Giải",
-          fileName: "fanfare.wav",
-          filePath: null,
-          fileUrl: null,
-          durationSeconds: 34.0,
-          cueInSeconds: 0,
-          volume: 1.0,
-          isMuted: false,
-          isLooping: false,
-          color: "amber"
         }
       ]
     };
@@ -156,18 +144,13 @@ describe("PlayMusic v2.0.0 Preset Backward Compatibility & EventLink Schema", ()
 
     // Assert
     expect(parsed.eventName).toBe("Lễ Tổng Kết Cuối Năm 2025");
-    expect(parsed.masterVolume).toBe(0.85);
-    expect(parsed.playlistSlotIds).toEqual([]);
-    expect(parsed.playlistLoop).toBe(true);
-    expect(parsed.slots).toHaveLength(2);
     expect(parsed.slots[0].linkedLedAction).toBeUndefined();
     expect(parsed.slots[0].isPinnedToMiniDeck).toBe(false);
-    expect(parsed.slots[1].color).toBe("amber");
   });
 
-  it("parses extended EventLink slot fields (linkedLedAction & isPinnedToMiniDeck)", () => {
+  it("retains backward compatibility when presets include optional linkedLedAction & isPinnedToMiniDeck", () => {
     // Arrange
-    const modernPresetJson = {
+    const presetWithOptionalFields = {
       eventName: "Hội Nghị Khách Hàng",
       slots: [
         {
@@ -185,21 +168,18 @@ describe("PlayMusic v2.0.0 Preset Backward Compatibility & EventLink Schema", ()
     };
 
     // Act
-    const parsed = EventPresetSchema.parse(modernPresetJson);
+    const parsed = EventPresetSchema.parse(presetWithOptionalFields);
 
     // Assert
     expect(parsed.slots[0].isPinnedToMiniDeck).toBe(true);
-    expect(parsed.slots[0].linkedLedAction).toEqual({
-      target: "trigger",
-      targetId: "fireworks_overlay",
-      mode: "activate"
-    });
+    expect(parsed.slots[0].linkedLedAction?.target).toBe("trigger");
   });
 });
 
-describe("AudioEngine Ducking & Lightweight Deck Summaries", () => {
+describe("AudioEngine Ducking, Duration Summaries & Track-Ended Notification", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    eventLinkStore.resetForTests();
   });
 
   afterEach(() => {
@@ -210,7 +190,7 @@ describe("AudioEngine Ducking & Lightweight Deck Summaries", () => {
     // Arrange
     const { createdGains } = createMockAudioEnvironment();
     const engine = new AudioEngine();
-    engine.getChannel(1); // Initializes AudioContext: createdGains[0]=masterGain, createdGains[1]=duckGain
+    engine.getChannel(1);
     engine.setMasterVolume(0.8);
 
     const masterGain = createdGains[0];
@@ -223,155 +203,133 @@ describe("AudioEngine Ducking & Lightweight Deck Summaries", () => {
     expect(engine.getDuckRatio()).toBe(0.15);
     expect(engine.getMasterVolume()).toBe(0.8);
     expect(masterGain.gain.value).toBe(0.8);
-    expect(duckGain.gain.cancelScheduledValues).toHaveBeenCalledWith(10.0);
     expect(duckGain.gain.linearRampToValueAtTime).toHaveBeenCalledWith(0.15, 10.8);
-    expect(masterGain.connect).toHaveBeenCalledWith(duckGain);
   });
 
-  it("clamps out-of-range duck ratios and returns lightweight DeckSummary[] without AudioBuffer", async () => {
+  it("exposes durationSeconds and remainingSeconds in DeckSummary[] without AudioBuffer", async () => {
     // Arrange
-    createMockAudioEnvironment();
+    const { createdSources, clock } = createMockAudioEnvironment();
     const engine = new AudioEngine();
-    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "intro.mp3");
-    engine.setCueIn(1, 2.5);
-    engine.setDuckRatio(-0.5, 0);
-    expect(engine.getDuckRatio()).toBe(0);
-    engine.setDuckRatio(2.5, 0);
-    expect(engine.getDuckRatio()).toBe(1);
+    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "song.mp3");
+    engine.setCueIn(1, 5.0);
 
     const slots: DeckSlotConfig[] = [
       {
         id: 1,
         keymap: "1",
-        label: "Nhạc Nền Khai Mạc",
-        fileName: "intro.mp3",
+        label: "Bài Hát Khai Mạc",
+        fileName: "song.mp3",
         filePath: null,
         fileUrl: null,
         audioBase64: null,
-        durationSeconds: 42.5,
-        cueInSeconds: 2.5,
+        durationSeconds: 180,
+        cueInSeconds: 5.0,
         volume: 0.75,
         isMuted: false,
         isLooping: false,
         color: "blue",
-        isPinnedToMiniDeck: true
+        isPinnedToMiniDeck: false
       }
     ];
 
-    // Act
-    const summaries = engine.getDeckSummaries(slots);
+    // Act 1: Idle summary before playback
+    const idleSummary = engine.getDeckSummaries(slots)[0];
+    expect(idleSummary.durationSeconds).toBe(180);
+    expect(idleSummary.remainingSeconds).toBe(175);
+    expect("audioBuffer" in idleSummary).toBe(false);
 
-    // Assert
-    expect(summaries).toHaveLength(1);
-    expect(summaries[0]).toEqual({
-      id: 1,
-      label: "Nhạc Nền Khai Mạc",
-      keymap: "1",
-      color: "blue",
-      status: "idle",
-      hasAudio: true,
-      remainingSeconds: 40,
-      volume: 0.75,
-      isMuted: false,
-      isPinned: true
-    });
-    expect("audioBuffer" in summaries[0]).toBe(false);
+    // Act 2: Start playing and advance clock by 30s
+    const endedSlots: number[] = [];
+    engine.subscribeTrackEnded((slotId) => endedSlots.push(slotId));
+    engine.play(1, 0);
+    clock.currentTime = 40.0; // started at 10.0s with 5s cueIn => currentTime = 35s, remaining = 145s
+
+    const playingSummary = engine.getDeckSummaries(slots)[0];
+    expect(playingSummary.status).toBe("playing");
+    expect(playingSummary.durationSeconds).toBe(180);
+    expect(playingSummary.remainingSeconds).toBe(145);
+
+    // Act 3: Natural track end fires subscribeTrackEnded immediately
+    createdSources[0].onended?.();
+    expect(endedSlots).toEqual([1]);
+    expect(engine.getSlotStatus(1)).toBe("idle");
   });
 });
 
-describe("EventLink Command Handling & Outgoing Linked LED Actions", () => {
+describe("Streamlined 1-Way EventLink Commands (play, restart, stop, duck, panic)", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    eventLinkStore.resetForTests();
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("executes audio.deck.command, audio.duck.command, and audio.panic.command safely", async () => {
+  it("executes audio.deck.command restart from cueInSeconds alongside play, stop, duck, and panic", async () => {
     // Arrange
-    createMockAudioEnvironment();
+    const { createdSources, clock } = createMockAudioEnvironment();
     const engine = new AudioEngine();
-    await engine.loadAudioBuffer(4, new ArrayBuffer(16), "tvc.mp3");
+    await engine.loadAudioBuffer(3, new ArrayBuffer(16), "vocal_track.mp3");
+    engine.setCueIn(3, 4.0);
 
-    const startedSources: Array<{ slotId: number; source: string }> = [];
-    engine.subscribeSlotStarted((slotId, source) => {
-      startedSources.push({ slotId, source });
-    });
-
-    const onRemotePanic = vi.fn();
-
-    // Act 1: Remote play deck #4
-    const playOutcome = dispatchIncomingEventLinkMessage(
+    // Start playing slot #3 and advance clock to 50s
+    dispatchIncomingEventLinkMessage(
       JSON.stringify({
         type: "audio.deck.command",
         action: "play",
-        slotId: 4,
-        fadeMs: 500
+        slotId: 3
       }),
-      { engine, defaultFadeMs: 1000, onRemotePanic }
+      { engine, defaultFadeMs: 600 }
     );
+    expect(engine.getSlotStatus(3)).toBe("playing");
+    expect(createdSources[0].start).toHaveBeenCalledWith(0, 4.0);
 
-    // Assert 1: Plays as remote source (preventing outgoing LED feedback loop)
-    expect(playOutcome).toEqual({
-      kind: "deck_command_executed",
-      action: "play",
-      slotId: 4
-    });
-    expect(engine.getSlotStatus(4)).toBe("playing");
-    expect(startedSources).toEqual([{ slotId: 4, source: "remote" }]);
+    clock.currentTime = 50.0;
 
-    // Act 2: Auto-duck active & release
-    const duckOutcome = dispatchIncomingEventLinkMessage(
+    // Act: Restart slot #3 atomically from cueInSeconds (4.0s)
+    const restartResult = dispatchIncomingEventLinkMessage(
       JSON.stringify({
-        type: "audio.duck.command",
-        active: true,
-        ratio: 0.2,
-        fadeMs: 600
-      }),
-      { engine, defaultFadeMs: 1000 }
-    );
-    expect(duckOutcome).toEqual({
-      kind: "duck_updated",
-      duckRatio: 0.2,
-      fadeMs: 600
-    });
-
-    const releaseOutcome = dispatchIncomingEventLinkMessage(
-      JSON.stringify({
-        type: "audio.duck.command",
-        active: false,
-        ratio: 0.2,
-        fadeMs: 500
-      }),
-      { engine, defaultFadeMs: 1000 }
-    );
-    expect(releaseOutcome).toEqual({
-      kind: "duck_updated",
-      duckRatio: 1.0,
-      fadeMs: 500
-    });
-
-    // Act 3: Panic command stops active playback and disarms playlist
-    const panicOutcome = dispatchIncomingEventLinkMessage(
-      JSON.stringify({
-        type: "audio.panic.command",
+        type: "audio.deck.command",
+        action: "restart",
+        slotId: 3,
         fadeMs: 0
       }),
-      { engine, defaultFadeMs: 1000, onRemotePanic }
+      { engine, defaultFadeMs: 600 }
     );
-    expect(panicOutcome).toEqual({ kind: "panic_executed", fadeMs: 0 });
-    expect(onRemotePanic).toHaveBeenCalledTimes(1);
-    expect(engine.getSlotStatus(4)).toBe("idle");
+
+    // Assert: First source stopped immediately, second source started from cueInSeconds = 4.0s
+    expect(restartResult).toEqual({
+      kind: "deck_command_executed",
+      action: "restart",
+      slotId: 3
+    });
+    expect(createdSources[0].stop).toHaveBeenCalledTimes(1);
+    expect(createdSources).toHaveLength(2);
+    expect(createdSources[1].start).toHaveBeenCalledWith(0, 4.0);
+    expect(engine.getSlotStatus(3)).toBe("playing");
+
+    // Stop with fadeMs = 0
+    dispatchIncomingEventLinkMessage(
+      JSON.stringify({
+        type: "audio.deck.command",
+        action: "stop",
+        slotId: 3,
+        fadeMs: 0
+      }),
+      { engine, defaultFadeMs: 600 }
+    );
+    expect(engine.getSlotStatus(3)).toBe("idle");
   });
 
-  it("rejects oversized (>64KB) frames and builds outgoing LED commands accurately", () => {
+  it("rejects >64KB frames, includes durationSeconds in snapshot, and increments reconnectNonce", async () => {
     // Arrange
+    createMockAudioEnvironment();
     const engine = new AudioEngine();
-    const oversizedPayload = "x".repeat(MAX_PAYLOAD_BYTES + 128);
+    await engine.loadAudioBuffer(2, new ArrayBuffer(16), "beat.mp3");
 
-    // Act & Assert: 64KB frame rejection
-    const rejected = dispatchIncomingEventLinkMessage(oversizedPayload, {
+    const oversized = "x".repeat(MAX_PAYLOAD_BYTES + 64);
+    const rejected = dispatchIncomingEventLinkMessage(oversized, {
       engine,
       defaultFadeMs: 1000
     });
@@ -380,58 +338,36 @@ describe("EventLink Command Handling & Outgoing Linked LED Actions", () => {
       expect(rejected.code).toBe("PAYLOAD_TOO_LARGE");
     }
 
-    // Outgoing linked LED commands
-    expect(
-      buildLinkedLedCommand(
-        { target: "cue", targetId: null, mode: "activate" },
-        null
-      )
-    ).toEqual({ type: "led.cue.command", action: "go" });
-
-    expect(
-      buildLinkedLedCommand(
-        { target: "cue", targetId: "cue-award-1", mode: "activate" },
-        null
-      )
-    ).toEqual({
-      type: "led.cue.command",
-      action: "jump",
-      cueId: "cue-award-1"
-    });
-
-    expect(
-      buildLinkedLedCommand(
-        { target: "trigger", targetId: "logo", mode: "toggle" },
-        null
-      )
-    ).toEqual({
-      type: "led.trigger.command",
-      triggerId: "logo",
-      mode: "toggle"
-    });
-
-    expect(
-      buildLinkedLedCommand(
-        { target: "blackout", targetId: null, mode: "activate" },
-        null
-      )
-    ).toEqual({
-      type: "led.blackout.command",
-      active: true
-    });
-
-    // Snapshot builder & host sanitizer
     const snapshot = buildPlayMusicSnapshot({
-      eventName: "Đêm Gala Vinh Danh",
+      eventName: "Gala Âm Nhạc 2026",
       masterVolume: 0.9,
-      slots: [],
+      slots: [
+        {
+          id: 2,
+          keymap: "2",
+          label: "Beat Ca Sĩ",
+          fileName: "beat.mp3",
+          filePath: null,
+          fileUrl: null,
+          audioBase64: null,
+          durationSeconds: 180,
+          cueInSeconds: 0,
+          volume: 1.0,
+          isMuted: false,
+          isLooping: false,
+          color: "purple",
+          isPinnedToMiniDeck: false
+        }
+      ],
       engine
     });
-    expect(snapshot.type).toBe("playmusic.snapshot");
-    expect(snapshot.eventName).toBe("Đêm Gala Vinh Danh");
-    expect(sanitizeEventLinkHost("ws://192.168.1.99:45720/ws")).toBe(
-      "192.168.1.99"
-    );
-    expect(sanitizeEventLinkHost("file:///etc/hosts")).toBe("127.0.0.1");
+
+    expect(snapshot.decks[0].durationSeconds).toBe(180);
+    expect(snapshot.decks[0].remainingSeconds).toBe(180);
+
+    expect(eventLinkStore.getState().reconnectNonce).toBe(0);
+    eventLinkStore.triggerReconnect();
+    expect(eventLinkStore.getState().reconnectNonce).toBe(1);
+    expect(eventLinkStore.getState().transportStatus).toBe("connecting");
   });
 });

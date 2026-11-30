@@ -4,12 +4,12 @@ import {
   MAX_SNAPSHOT_ITEMS,
   MAX_TITLE_LENGTH,
   parseEventLinkFrame,
-  type EventLinkMessage,
+  type AudioDeckAction,
   type LedStageSnapshotMessage,
   type PlayMusicSnapshotMessage
 } from "@event-suite/protocol";
 import type { AudioEngine } from "../audio/audioEngine";
-import type { DeckSlotConfig, LinkedLedAction } from "../../types";
+import type { DeckSlotConfig } from "../../types";
 import { logger } from "../../utils/logger";
 
 export interface EventLinkDispatcherDeps {
@@ -29,10 +29,9 @@ export type EventLinkDispatchResult =
       kind: "auth_result";
       success: boolean;
       message?: string;
-      retryAfterSeconds?: number;
     }
   | { kind: "ledstage_snapshot"; snapshot: LedStageSnapshotMessage }
-  | { kind: "deck_command_executed"; action: string; slotId: number }
+  | { kind: "deck_command_executed"; action: AudioDeckAction; slotId: number }
   | { kind: "duck_updated"; duckRatio: number; fadeMs: number }
   | { kind: "panic_executed"; fadeMs: number };
 
@@ -48,6 +47,7 @@ export function buildPlayMusicSnapshot(params: {
     label: deck.label.slice(0, MAX_TITLE_LENGTH),
     keymap: deck.keymap.slice(0, MAX_KEYMAP_LENGTH),
     volume: Math.max(0, Math.min(2, deck.volume)),
+    durationSeconds: Math.max(0, deck.durationSeconds ?? 0),
     remainingSeconds: Math.max(0, deck.remainingSeconds)
   }));
 
@@ -57,48 +57,6 @@ export function buildPlayMusicSnapshot(params: {
     masterVolume: Math.max(0, Math.min(2, params.masterVolume)),
     duckRatio: Math.max(0, Math.min(1, params.engine.getDuckRatio())),
     decks
-  };
-}
-
-export function buildLinkedLedCommand(
-  action: LinkedLedAction,
-  currentSnapshot: LedStageSnapshotMessage | null
-): EventLinkMessage | null {
-  if (action.target === "cue") {
-    const targetId = action.targetId?.trim() || "";
-    if (targetId.length > 0) {
-      return {
-        type: "led.cue.command",
-        action: "jump",
-        cueId: targetId
-      };
-    }
-    return {
-      type: "led.cue.command",
-      action: "go"
-    };
-  }
-
-  if (action.target === "trigger") {
-    const targetId = action.targetId?.trim() || "";
-    if (targetId.length === 0) {
-      return null;
-    }
-    return {
-      type: "led.trigger.command",
-      triggerId: targetId,
-      mode: action.mode
-    };
-  }
-
-  const nextActive =
-    action.mode === "toggle"
-      ? !(currentSnapshot?.isBlackout ?? false)
-      : true;
-
-  return {
-    type: "led.blackout.command",
-    active: nextActive
   };
 }
 
@@ -162,8 +120,7 @@ export function dispatchIncomingEventLinkMessage(
       return {
         kind: "auth_result",
         success: msg.success,
-        message: msg.message,
-        retryAfterSeconds: msg.retryAfterSeconds
+        message: msg.message
       };
     }
 
@@ -175,23 +132,28 @@ export function dispatchIncomingEventLinkMessage(
     }
 
     case "audio.deck.command": {
-      const fadeMs = msg.fadeMs ?? deps.defaultFadeMs;
-      if (msg.action === "play") {
+      if (msg.action === "restart") {
+        deps.onRemotePlayTrigger?.(msg.slotId);
+        deps.engine.restart(msg.slotId, msg.fadeMs ?? 0, { source: "remote" });
+      } else if (msg.action === "play") {
+        const fadeMs = msg.fadeMs ?? deps.defaultFadeMs;
         if (deps.engine.getSlotStatus(msg.slotId) !== "playing") {
           deps.onRemotePlayTrigger?.(msg.slotId);
         }
         deps.engine.play(msg.slotId, fadeMs, { source: "remote" });
       } else if (msg.action === "pause") {
-        deps.engine.pause(msg.slotId, fadeMs);
+        deps.engine.pause(msg.slotId, msg.fadeMs ?? deps.defaultFadeMs);
       } else if (msg.action === "stop") {
         deps.onRemoteStopTrigger?.(msg.slotId);
-        deps.engine.stop(msg.slotId, fadeMs);
+        deps.engine.stop(msg.slotId, msg.fadeMs ?? deps.defaultFadeMs);
       } else if (msg.action === "toggle") {
+        const fadeMs = msg.fadeMs ?? deps.defaultFadeMs;
         if (deps.engine.getSlotStatus(msg.slotId) !== "playing") {
           deps.onRemotePlayTrigger?.(msg.slotId);
         }
         deps.engine.togglePlayPause(msg.slotId, fadeMs, { source: "remote" });
       }
+
       return {
         kind: "deck_command_executed",
         action: msg.action,
