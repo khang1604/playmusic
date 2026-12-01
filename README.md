@@ -2,7 +2,7 @@
 
 > **Phần mềm phát nhạc sự kiện, sân khấu, Soundboard & Audio Cue độ trễ siêu thấp cho Ubuntu Linux & Windows**  
 
-[Tải về / Downloads](#-tải-về--cài-đặt--downloads-latest-release-v200)
+[Tải về / Downloads](#-tải-về--cài-đặt--downloads-latest-release-v210)
 
 ---
 
@@ -38,15 +38,15 @@ Khác với các trình phát nhạc thông thường (chỉ mở được từn
 
 ---
 
-## 📥 Tải về & Cài đặt / Downloads (Latest Release v2.0.0)
+## 📥 Tải về & Cài đặt / Downloads (Latest Release v2.1.0)
 
-Get the latest pre-compiled installers directly from [GitHub Releases v2.0.0](https://github.com/khang1604/playmusic/releases/tag/v2.0.0):
+Get the latest pre-compiled installers directly from [GitHub Releases v2.1.0](https://github.com/khang1604/playmusic/releases/tag/v2.1.0):
 
 | Platform | Format | Download Link |
 | :--- | :--- | :--- |
-| **Ubuntu Linux** | `.deb` (Recommended) | [PlayMusic_2.0.0_amd64.deb](https://github.com/khang1604/playmusic/releases/download/v2.0.0/PlayMusic_2.0.0_amd64.deb) |
-| **Linux Portable** | `.AppImage` (Run anywhere) | [PlayMusic_2.0.0_amd64.AppImage](https://github.com/khang1604/playmusic/releases/download/v2.0.0/PlayMusic_2.0.0_amd64.AppImage) |
-| **Windows** | `.exe` Setup | [PlayMusic_2.0.0_x64-setup.exe](https://github.com/khang1604/playmusic/releases/download/v2.0.0/PlayMusic_2.0.0_x64-setup.exe) |
-| **Windows** | `.msi` Package | [PlayMusic_2.0.0_x64_en-US.msi](https://github.com/khang1604/playmusic/releases/download/v2.0.0/PlayMusic_2.0.0_x64_en-US.msi) |
+| **Ubuntu Linux** | `.deb` (Recommended) | [PlayMusic_2.1.0_amd64.deb](https://github.com/khang1604/playmusic/releases/download/v2.1.0/PlayMusic_2.1.0_amd64.deb) |
+| **Linux Portable** | `.AppImage` (Run anywhere) | [PlayMusic_2.1.0_amd64.AppImage](https://github.com/khang1604/playmusic/releases/download/v2.1.0/PlayMusic_2.1.0_amd64.AppImage) |
+| **Windows** | `.exe` Setup | [PlayMusic_2.1.0_x64-setup.exe](https://github.com/khang1604/playmusic/releases/download/v2.1.0/PlayMusic_2.1.0_x64-setup.exe) |
+| **Windows** | `.msi` Package | [PlayMusic_2.1.0_x64_en-US.msi](https://github.com/khang1604/playmusic/releases/download/v2.1.0/PlayMusic_2.1.0_x64_en-US.msi) |
 
 ---

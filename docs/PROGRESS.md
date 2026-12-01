@@ -1,5 +1,15 @@
 # PLAYMUSIC - PROJECT PROGRESS & MILESTONES
 
+### Session Status [2026-12-01]
+- **Task:** Release v2.1.0 — Standalone EventLink Bridge (`EcosystemStatusCard` in `MasterConsole`) | **State:** Released
+- **Active Directory:** `C:\Project\playmusic`
+- **Target OS:** Ubuntu 24.04 / 26.04 LTS & Windows 10/11 (Tauri v2)
+
+### Release v2.1.0 Deliverables
+- [x] Vendored `packages/eventlink-protocol` inside repository and updated `frontend/package.json`, `src-tauri/Cargo.toml`, `package.json`, and `.github/workflows/release.yml` for 100% standalone cross-platform CI/CD builds.
+- [x] Bumped version to `2.1.0` across `package.json`, `frontend/package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `README.md`.
+- [x] Merged `feat/eventlink-bridge` into `main` and pushed git tag `v2.1.0` to trigger GitHub Actions release workflow.
+
 ### Session Status [2026-11-30]
 - **Task:** Minimalist EventLink v1 Bridge & `EcosystemStatusCard` Refinement (`feat/eventlink-bridge`) | **State:** Completed & Verified
 - **Active Directory:** `C:\Project\playmusic`

@@ -18,6 +18,8 @@ id_rsa*
 
 # Dependencies
 node_modules/
+frontend/node_modules/
+packages/**/node_modules/
 .pnpm-store/
 venv/
 .venv/

@@ -1,0 +1,20 @@
+[package]
+name = "eventlink-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Shared EventLink v1 real-time WebSocket protocol, PIN rate-limiter, mDNS discovery, and auto-hub peer SDK"
+license = "MIT"
+
+[features]
+default = []
+mdns = ["dep:mdns-sd"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.2"
+mdns-sd = { version = "0.11", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.24"

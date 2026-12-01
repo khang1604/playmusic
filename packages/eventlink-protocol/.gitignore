@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# Node / TypeScript artifacts
+node_modules/
+ts/node_modules/
+ts/dist/
+coverage/
+ts/coverage/
+
+# Environment & local scratchpads
+.env
+.env.*
+!.env.example
+.local/
+*.log
+.DS_Store
+Thumbs.db

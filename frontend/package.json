@@ -1,7 +1,7 @@
 {
   "name": "playmusic-frontend",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,7 +11,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@event-suite/protocol": "file:../../eventlink-protocol/ts",
+    "@event-suite/protocol": "file:../packages/eventlink-protocol/ts",
     "@tauri-apps/api": "^2.12.0",
     "@tauri-apps/plugin-shell": "^2.6.0",
     "clsx": "^2.1.1",
