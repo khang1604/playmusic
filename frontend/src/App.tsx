@@ -3,6 +3,7 @@ import { UploadCloud, Music, RotateCcw, AlertTriangle } from "lucide-react";
 import { DeckCard } from "./components/deck/DeckCard";
 import { MasterConsole } from "./components/controls/MasterConsole";
 import { audioEngine } from "./features/audio/audioEngine";
+import { useEventLinkBridge } from "./features/eventlink/useEventLinkBridge";
 import { usePlaylistController } from "./features/playlist/usePlaylistController";
 import { DEFAULT_KEYMAPS, sortSlotsByKeymap } from "./utils/slotSorting";
 import { logger } from "./utils/logger";
@@ -14,7 +15,7 @@ import {
   blobToBase64,
   base64ToArrayBuffer
 } from "./utils/audioStorage";
-import { EventPresetSchema, type DeckSlotConfig } from "./types";
+import { DeckSlotSchema, EventPresetSchema, type DeckSlotConfig } from "./types";
 
 function generateDefaultSlots(count = 20): DeckSlotConfig[] {
   return Array.from({ length: count }, (_, index) => {
@@ -32,7 +33,8 @@ function generateDefaultSlots(count = 20): DeckSlotConfig[] {
       volume: 1.0,
       isMuted: false,
       isLooping: false,
-      color: "slate"
+      color: "slate",
+      isPinnedToMiniDeck: false
     };
   });
 }
@@ -146,9 +148,15 @@ export const App: React.FC = () => {
     try {
       const saved = localStorage.getItem("playmusic_session_slots");
       if (saved) {
-        const parsed = JSON.parse(saved);
+        const parsed: unknown = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          const validated = parsed
+            .map((item) => DeckSlotSchema.safeParse(item))
+            .filter((res): res is { success: true; data: DeckSlotConfig } => res.success)
+            .map((res) => res.data);
+          if (validated.length > 0) {
+            return validated;
+          }
         }
       }
     } catch {
@@ -174,6 +182,16 @@ export const App: React.FC = () => {
     slots,
     fadeDurationMs,
     exclusiveMode
+  });
+
+  useEventLinkBridge({
+    eventName,
+    masterVolume,
+    fadeDurationMs,
+    slots,
+    onRemotePlayTrigger: playlist.notifyManualSlotTrigger,
+    onRemoteStopTrigger: playlist.notifyManualSlotStop,
+    onRemotePanic: playlist.disarmPlaylist
   });
 
   const handleSortByKeymap = useCallback(() => {
@@ -300,7 +318,8 @@ export const App: React.FC = () => {
         volume: 1.0,
         isMuted: false,
         isLooping: false,
-        color: "slate"
+        color: "slate",
+        isPinnedToMiniDeck: false
       };
       return [...prev, newSlot];
     });
@@ -485,7 +504,8 @@ export const App: React.FC = () => {
             volume: 1.0,
             isMuted: false,
             isLooping: false,
-            color: "slate"
+            color: "slate",
+            isPinnedToMiniDeck: false
           });
         }
 
@@ -569,7 +589,8 @@ export const App: React.FC = () => {
             volume: 1.0,
             isMuted: false,
             isLooping: false,
-            color: "slate"
+            color: "slate",
+            isPinnedToMiniDeck: false
           });
         }
 
@@ -1130,6 +1151,7 @@ export const App: React.FC = () => {
       // 1. Immediately silence any active audio
       audioEngine.panicMuteAll(0);
       audioEngine.resetAllChannels();
+      audioEngine.setDuckRatio(1.0, 0);
 
       // 2. Clear localStorage session cache
       localStorage.removeItem("playmusic_session_slots");
@@ -1162,7 +1184,8 @@ export const App: React.FC = () => {
       keymap: s.keymap,
       hasAudio: Boolean(s.fileName)
     }));
-  const hasAnyLoadedAudio = slots.some((s) => Boolean(s.fileName));
+  const loadedSlotsCount = slots.filter((s) => Boolean(s.fileName)).length;
+  const hasAnyLoadedAudio = loadedSlotsCount > 0;
 
   return (
     <div
@@ -1273,6 +1296,7 @@ export const App: React.FC = () => {
           onFadeDurationChange={setFadeDurationMs}
           activeCount={activeCount}
           totalSlots={slots.length}
+          loadedSlotsCount={loadedSlotsCount}
           exclusiveMode={exclusiveMode}
           onToggleExclusiveMode={handleToggleExclusiveMode}
           onPanicStop={handlePanicStop}

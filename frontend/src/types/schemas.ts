@@ -17,6 +17,17 @@ export const StageColorEnum = z.enum([
 export type StageColor = z.infer<typeof StageColorEnum>;
 
 /**
+ * Optional cross-app LED action triggered when a PlayMusic deck slot starts playing
+ */
+export const LinkedLedActionSchema = z.object({
+  target: z.enum(["cue", "trigger", "blackout"]),
+  targetId: z.string().nullable().default(null),
+  mode: z.enum(["activate", "toggle"]).default("activate")
+});
+
+export type LinkedLedAction = z.infer<typeof LinkedLedActionSchema>;
+
+/**
  * Single Deck Slot Configuration Schema (Robust & Permissive for Long Song Titles)
  */
 export const DeckSlotSchema = z.object({
@@ -32,7 +43,9 @@ export const DeckSlotSchema = z.object({
   volume: z.number().default(1.0),
   isMuted: z.boolean().default(false),
   isLooping: z.boolean().default(false),
-  color: StageColorEnum.catch("slate").default("slate")
+  color: StageColorEnum.catch("slate").default("slate"),
+  linkedLedAction: LinkedLedActionSchema.optional(),
+  isPinnedToMiniDeck: z.boolean().optional().default(false)
 });
 
 export type DeckSlotConfig = z.infer<typeof DeckSlotSchema>;

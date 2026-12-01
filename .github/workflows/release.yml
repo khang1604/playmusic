@@ -47,6 +47,8 @@ jobs:
         run: |
           npm install -g @tauri-apps/cli@^2
           npm install
+          npm --prefix packages/eventlink-protocol/ts install
+          npm --prefix packages/eventlink-protocol/ts run build
           npm --prefix frontend install
           npm --prefix frontend run build
 

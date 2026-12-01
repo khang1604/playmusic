@@ -14,6 +14,7 @@ import {
   ArrowUpDown
 } from "lucide-react";
 import { audioEngine } from "../../features/audio/audioEngine";
+import { EcosystemStatusCard } from "./EcosystemStatusCard";
 import { PlaylistPanel, type PlaylistPanelProps } from "./PlaylistPanel";
 
 interface MasterConsoleProps {
@@ -23,6 +24,7 @@ interface MasterConsoleProps {
   onFadeDurationChange: (ms: number) => void;
   activeCount: number;
   totalSlots: number;
+  loadedSlotsCount?: number;
   exclusiveMode: boolean;
   onToggleExclusiveMode: (enabled: boolean) => void;
   onPanicStop: () => void;
@@ -54,6 +56,7 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
   onFadeDurationChange,
   activeCount,
   totalSlots,
+  loadedSlotsCount = 0,
   exclusiveMode,
   onToggleExclusiveMode,
   onPanicStop,
@@ -249,6 +252,9 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
             </span>
           </div>
         </div>
+
+        {/* EventLink Ecosystem Status Card */}
+        <EcosystemStatusCard loadedSlotsCount={loadedSlotsCount} />
 
         {/* Playback Mode (Đa âm vs Độc quyền) */}
         <div className="mode-box p-2.5 bg-slate-900/70 rounded-xl border border-slate-800/80">

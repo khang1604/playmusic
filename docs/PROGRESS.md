@@ -1,5 +1,33 @@
 # PLAYMUSIC - PROJECT PROGRESS & MILESTONES
 
+### Session Status [2026-12-01]
+- **Task:** Release v2.1.0 — Standalone EventLink Bridge (`EcosystemStatusCard` in `MasterConsole`) | **State:** Released
+- **Active Directory:** `C:\Project\playmusic`
+- **Target OS:** Ubuntu 24.04 / 26.04 LTS & Windows 10/11 (Tauri v2)
+
+### Release v2.1.0 Deliverables
+- [x] Vendored `packages/eventlink-protocol` inside repository and updated `frontend/package.json`, `src-tauri/Cargo.toml`, `package.json`, and `.github/workflows/release.yml` for 100% standalone cross-platform CI/CD builds.
+- [x] Bumped version to `2.1.0` across `package.json`, `frontend/package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `README.md`.
+- [x] Merged `feat/eventlink-bridge` into `main` and pushed git tag `v2.1.0` to trigger GitHub Actions release workflow.
+
+### Session Status [2026-11-30]
+- **Task:** Minimalist EventLink v1 Bridge & `EcosystemStatusCard` Refinement (`feat/eventlink-bridge`) | **State:** Completed & Verified
+- **Active Directory:** `C:\Project\playmusic`
+- **Target OS:** Ubuntu 24.04 / 26.04 LTS & Windows 10/11 (Tauri v2)
+
+### EventLink Ecosystem Deliverables (`feat/eventlink-bridge`)
+- [x] **Backward-Compatible Schema Extensions (`frontend/src/types/schemas.ts`, `types/index.ts`):**
+  - Preserved optional `linkedLedAction` and `isPinnedToMiniDeck` (`default(false)`) in `DeckSlotSchema` for 100% compatibility with existing `.json` presets, and added `durationSeconds` to `DeckSummary`.
+- [x] **AudioEngine Auto-Ducking, Atomic Restart & Master Clock Summaries (`frontend/src/features/audio/audioEngine.ts`):**
+  - Dedicated `duckGain: GainNode` (`setDuckRatio` via `linearRampToValueAtTime` without mutating `masterVolume`), atomic `restart(slotId, fadeMs)` from `cueInSeconds`, and `getDeckSummaries(slots)` exposing `durationSeconds` + `remainingSeconds` (zero `AudioBuffer` references).
+- [x] **Streamlined 1-Way Localhost EventLink Bridge (`frontend/src/features/eventlink/`):**
+  - Auto-connects to `ws://127.0.0.1:45720/ws` (`EventLinkBrowserClient`) or Tauri IPC (`configure_eventlink`, `send_eventlink_message`, `eventlink://message`), publishes `playmusic.snapshot` throttled `~120ms` during playback AND immediately on `subscribeSlotStarted` / `subscribeTrackEnded` (for instant `HẾT NHẠC` detection in `LEDStage`), and executes `audio.deck.command` (`play/pause/stop/toggle/restart`), `audio.duck.command`, and `audio.panic.command`.
+- [x] **Clean PlayMusic v2.0.0 UI + Single `EcosystemStatusCard` (`MasterConsole.tsx`, `EcosystemStatusCard.tsx`):**
+  - Removed top `LedMiniDeck` & `LedConnectionModal`; restored `DeckCard.tsx` and `EditSlotModal.tsx` 100% to clean PlayMusic v2.0.0 UI.
+  - Added compact `EcosystemStatusCard` right under `TRẠNG THÁI` in `MasterConsole` (`LEDStage: Kết nối` / `Chưa kết nối`, loaded audio count, and `↻` reconnect button, compact-safe at `max-height: 740px`).
+- [x] **Tauri Rust Desktop Runtime & Automated Tests:**
+  - Integrated `eventlink-rs` in `src-tauri/src/eventlink_bridge.rs` & `main.rs`, 6/6 Vitest tests passing (`npm test`), `tsc -b && vite build` green, and `graphify-out` updated.
+
 ### Session Status [2026-11-27]
 - **Task:** Release v2.0.0 - Playlist Auto-Next Queue & Keypress Slot Sorting | **State:** Released
 - **Active Directory:** `C:\Project\playmusic`

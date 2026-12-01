@@ -1,5 +1,12 @@
 import { logger } from "../../utils/logger";
-import type { DeckRuntimeState, PlaybackStatus } from "../../types";
+import type {
+  DeckRuntimeState,
+  DeckSlotConfig,
+  DeckSummary,
+  PlaybackStatus
+} from "../../types";
+
+export type PlayTriggerSource = "local" | "remote";
 
 interface Channel {
   id: number;
@@ -16,14 +23,19 @@ interface Channel {
   listeners: Set<(state: DeckRuntimeState) => void>;
 }
 
-class AudioEngine {
+export class AudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private duckGain: GainNode | null = null;
+  private masterVolumeValue: number = 1.0;
+  private duckRatio: number = 1.0;
   private analyserLeft: AnalyserNode | null = null;
   private analyserRight: AnalyserNode | null = null;
   private exclusiveMode: boolean = false;
   private channels: Map<number, Channel> = new Map();
   private trackEndedListeners: Set<(slotId: number) => void> = new Set();
+  private slotStartedListeners: Set<(slotId: number, source: PlayTriggerSource) => void> = new Set();
+  private engineChangeListeners: Set<() => void> = new Set();
   private tickerId: number | null = null;
   private dataL: Uint8Array<ArrayBuffer> | null = null;
   private dataR: Uint8Array<ArrayBuffer> | null = null;
@@ -37,8 +49,12 @@ class AudioEngine {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: "interactive" });
       this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.setValueAtTime(this.masterVolumeValue, this.ctx.currentTime);
 
-      // Split master into Left & Right for Stereo VU Meter
+      this.duckGain = this.ctx.createGain();
+      this.duckGain.gain.setValueAtTime(this.duckRatio, this.ctx.currentTime);
+
+      // Split post-duck master into Left & Right for Stereo VU Meter
       const splitter = this.ctx.createChannelSplitter(2);
       this.analyserLeft = this.ctx.createAnalyser();
       this.analyserRight = this.ctx.createAnalyser();
@@ -47,15 +63,18 @@ class AudioEngine {
       this.dataL = new Uint8Array(this.analyserLeft.frequencyBinCount);
       this.dataR = new Uint8Array(this.analyserRight.frequencyBinCount);
 
-      this.masterGain.connect(splitter);
+      this.masterGain.connect(this.duckGain);
+      this.duckGain.connect(splitter);
       splitter.connect(this.analyserLeft, 0);
       splitter.connect(this.analyserRight, 1);
 
-      this.masterGain.connect(this.ctx.destination);
-      logger.info("Web AudioContext initialized with Stereo Analyser successfully");
+      this.duckGain.connect(this.ctx.destination);
+      logger.info("Web AudioContext initialized with Stereo Analyser and Duck GainNode successfully");
     }
     if (this.ctx.state === "suspended") {
-      this.ctx.resume();
+      void Promise.resolve(this.ctx.resume()).catch(() => {
+        // Suspended until user gesture
+      });
     }
     return this.ctx;
   }
@@ -138,12 +157,14 @@ class AudioEngine {
     }
   }
 
-  public play(slotId: number, fadeMs = 0) {
+  public play(slotId: number, fadeMs = 0, options?: { source?: PlayTriggerSource }) {
     const ctx = this.initContext();
     const channel = this.getChannel(slotId);
     if (!channel.buffer) return;
 
     if (channel.status === "playing") return;
+
+    const triggerSource: PlayTriggerSource = options?.source ?? "local";
 
     // Exclusive Mode: Automatically fade out any other actively playing track
     if (this.exclusiveMode) {
@@ -199,6 +220,7 @@ class AudioEngine {
     this.updateGain(channel);
     this.notify(channel);
     this.startPlaybackTicker();
+    this.emitSlotStarted(slotId, triggerSource);
     logger.debug(`Slot ${slotId} playing at offset ${offset}s (Duration: ${duration}s)`);
   }
 
@@ -330,13 +352,18 @@ class AudioEngine {
     logger.debug(`Slot ${slotId} seeked to ${clampedTime.toFixed(2)}s`);
   }
 
-  public togglePlayPause(slotId: number, fadeMs = 0) {
+  public togglePlayPause(slotId: number, fadeMs = 0, options?: { source?: PlayTriggerSource }) {
     const channel = this.getChannel(slotId);
     if (channel.status === "playing") {
       this.pause(slotId, fadeMs);
     } else {
-      this.play(slotId, fadeMs);
+      this.play(slotId, fadeMs, options);
     }
+  }
+
+  public restart(slotId: number, fadeMs = 0, options?: { source?: PlayTriggerSource }) {
+    this.stop(slotId, 0);
+    this.play(slotId, fadeMs, options);
   }
 
   public setExclusiveMode(enabled: boolean) {
@@ -457,10 +484,86 @@ class AudioEngine {
   }
 
   public setMasterVolume(volume: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+    this.masterVolumeValue = clamped;
     if (this.masterGain && this.ctx) {
-      const clamped = Math.max(0, Math.min(1, volume));
       this.masterGain.gain.setValueAtTime(clamped, this.ctx.currentTime);
     }
+    this.emitEngineChange();
+  }
+
+  public getMasterVolume(): number {
+    return this.masterVolumeValue;
+  }
+
+  public setDuckRatio(ratio: number, fadeMs = 600) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 1));
+    const safeFadeMs = Math.max(0, Number.isFinite(fadeMs) ? fadeMs : 600);
+    this.duckRatio = clamped;
+
+    if (!this.ctx && typeof window !== "undefined") {
+      const hasAudioCtx = Boolean(
+        window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      );
+      if (hasAudioCtx) {
+        this.initContext();
+      }
+    }
+
+    if (this.duckGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      const gainParam = this.duckGain.gain;
+      if (typeof gainParam.cancelScheduledValues === "function") {
+        gainParam.cancelScheduledValues(now);
+      }
+      gainParam.setValueAtTime(gainParam.value, now);
+      if (safeFadeMs > 0) {
+        gainParam.linearRampToValueAtTime(clamped, now + safeFadeMs / 1000);
+      } else {
+        gainParam.setValueAtTime(clamped, now);
+      }
+    }
+
+    this.emitEngineChange();
+    logger.debug(`Duck ratio set to ${clamped} (fadeMs: ${safeFadeMs})`);
+  }
+
+  public getDuckRatio(): number {
+    return this.duckRatio;
+  }
+
+  public getDeckSummaries(slots: readonly DeckSlotConfig[]): DeckSummary[] {
+    return slots.map((slot) => {
+      const channel = this.channels.get(slot.id);
+      const durationSeconds = channel?.buffer
+        ? Math.round(channel.buffer.duration * 100) / 100
+        : Math.max(0, Math.round((slot.durationSeconds || 0) * 100) / 100);
+
+      let remainingSeconds = 0;
+      if (channel?.buffer) {
+        const state = this.getRuntimeState(channel);
+        remainingSeconds = Math.round(state.remainingTime * 100) / 100;
+      } else if (durationSeconds > 0) {
+        remainingSeconds = Math.max(
+          0,
+          Math.round((durationSeconds - slot.cueInSeconds) * 100) / 100
+        );
+      }
+      return {
+        id: slot.id,
+        label: slot.label,
+        keymap: slot.keymap,
+        color: slot.color,
+        status: channel ? channel.status : "idle",
+        hasAudio: Boolean(channel?.buffer || slot.fileName),
+        durationSeconds,
+        remainingSeconds,
+        volume: slot.volume,
+        isMuted: slot.isMuted,
+        isPinned: Boolean(slot.isPinnedToMiniDeck)
+      };
+    });
   }
 
   public panicMuteAll(fadeMs = 200) {
@@ -495,8 +598,30 @@ class AudioEngine {
     };
   }
 
+  public subscribeSlotStarted(callback: (slotId: number, source: PlayTriggerSource) => void) {
+    this.slotStartedListeners.add(callback);
+    return () => {
+      this.slotStartedListeners.delete(callback);
+    };
+  }
+
+  public subscribeEngineChange(callback: () => void) {
+    this.engineChangeListeners.add(callback);
+    return () => {
+      this.engineChangeListeners.delete(callback);
+    };
+  }
+
   private emitTrackEnded(slotId: number) {
     this.trackEndedListeners.forEach((fn) => fn(slotId));
+  }
+
+  private emitSlotStarted(slotId: number, source: PlayTriggerSource) {
+    this.slotStartedListeners.forEach((fn) => fn(slotId, source));
+  }
+
+  private emitEngineChange() {
+    this.engineChangeListeners.forEach((fn) => fn());
   }
 
   private getRuntimeState(channel: Channel): DeckRuntimeState {
@@ -523,17 +648,20 @@ class AudioEngine {
   private notify(channel: Channel) {
     const state = this.getRuntimeState(channel);
     channel.listeners.forEach((fn) => fn(state));
+    this.emitEngineChange();
   }
 
   public checkStopTicker() {
     if (this.getActivePlayingCount() === 0 && this.tickerId) {
-      cancelAnimationFrame(this.tickerId);
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.tickerId);
+      }
       this.tickerId = null;
     }
   }
 
   private startPlaybackTicker() {
-    if (this.tickerId) return;
+    if (this.tickerId || typeof requestAnimationFrame !== "function") return;
     let lastTick = 0;
     const THROTTLE_MS = 100; // 10 FPS is plenty for audio progress & time counters, cuts 90% CPU/GPU overhead
 
@@ -551,9 +679,11 @@ class AudioEngine {
         lastTick = now;
         for (const channel of this.channels.values()) {
           if (channel.status === "playing" && channel.listeners.size > 0) {
-            this.notify(channel);
+            const state = this.getRuntimeState(channel);
+            channel.listeners.forEach((fn) => fn(state));
           }
         }
+        this.emitEngineChange();
       }
       this.tickerId = requestAnimationFrame(tick);
     };

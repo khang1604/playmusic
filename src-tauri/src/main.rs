@@ -1,8 +1,14 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod eventlink_bridge;
+
 use std::fs;
 use std::path::PathBuf;
+
+use eventlink_bridge::{
+    configure_eventlink, get_eventlink_status, send_eventlink_message, EventLinkBridgeState,
+};
 
 #[tauri::command]
 fn save_preset_file(default_filename: String, content: String) -> Result<Option<String>, String> {
@@ -121,12 +127,16 @@ fn read_audio_file(file_path: String) -> Result<Vec<u8>, String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .manage(EventLinkBridgeState::new())
         .invoke_handler(tauri::generate_handler![
             save_preset_file,
             pick_preset_file,
             pick_audio_folder,
             scan_folder_audio_files,
-            read_audio_file
+            read_audio_file,
+            configure_eventlink,
+            send_eventlink_message,
+            get_eventlink_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running PlayMusic application");

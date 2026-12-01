@@ -1,10 +1,12 @@
 {
   "name": "playmusic",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "scripts": {
     "dev": "npm --prefix frontend run dev",
-    "build": "npm --prefix frontend run build",
+    "build:protocol": "npm --prefix packages/eventlink-protocol/ts run build",
+    "build": "npm run build:protocol && npm --prefix frontend run build",
+    "test": "npm --prefix packages/eventlink-protocol/ts test && npm --prefix frontend run test",
     "tauri": "tauri"
   },
   "devDependencies": {
