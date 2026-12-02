@@ -598,6 +598,20 @@ export class RustAudioBackend implements IAudioBackend {
     };
   }
 
+  public subscribeAudioBlocked(callback: (blocked: boolean) => void): () => void {
+    // Rust native cpal output directly drives OS audio (WASAPI/ALSA) and is never browser-blocked.
+    callback(false);
+    return () => undefined;
+  }
+
+  public isAudioBlockedByBrowser(): boolean {
+    return false;
+  }
+
+  public async unlockAudio(): Promise<boolean> {
+    return true;
+  }
+
   private emitEngineChange(): void {
     this.engineChangeListeners.forEach((fn) => fn());
   }

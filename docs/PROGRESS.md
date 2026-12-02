@@ -1,5 +1,13 @@
 # PLAYMUSIC - PROJECT PROGRESS & MILESTONES
 
+### Session Status [2026-12-02 — UX & Audio Guard Fixes]
+- **Task:** Browser Remote Audio Autoplay Lock Guard (Web Audio Fallback) | **State:** Completed & Verified (`23/23` tests + build + live Browser QA)
+- **Deliverables:**
+  - Added `subscribeAudioBlocked`, `isAudioBlockedByBrowser`, and `unlockAudio` to `IAudioBackend` (`frontend/src/features/audio/types.ts`, `audioEngine.ts`, `rustAudioBackend.ts`).
+  - Hardened `WebAudioBackend` (`frontend/src/features/audio/webAudioBackend.ts`) with capture-phase first-gesture auto-unlock (`pointerdown`/`keydown`), `ctx.onstatechange` listener, and `pendingPlay` hold queue when Chromium keeps `AudioContext` suspended (prevents silent fake timeline drift and auto-resumes playback immediately upon user unlock).
+  - Added interactive amber warning banner with `"Mở khóa loa"` CTA in `frontend/src/App.tsx`.
+  - Added unit test in `frontend/src/__tests__/eventlinkBridge.test.ts`; verified `12/12` protocol + `11/11` frontend tests and `tsc -b && vite build` green.
+
 ### Session Status [2026-12-02]
 - **Task:** v2.2.0 Rust Native Streaming Audio Engine (`symphonia` + `cpal` + `ringbuf`) & `.pmshow` Portable Bundle (`feat/rust-audio-engine`) | **State:** Implemented & Frontend/Protocol Verified (Rust CI pending push)
 - **Active Directory:** `C:\Project\playmusic`

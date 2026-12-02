@@ -370,4 +370,44 @@ describe("Streamlined 1-Way EventLink Commands (play, restart, stop, duck, panic
     expect(eventLinkStore.getState().reconnectNonce).toBe(1);
     expect(eventLinkStore.getState().transportStatus).toBe("connecting");
   });
+
+  it("holds playback cleanly instead of advancing silently when browser suspends AudioContext, then resumes on unlock", async () => {
+    // Arrange
+    const { createdSources } = createMockAudioEnvironment();
+    const origWin = globalThis.window as unknown as {
+      AudioContext: new () => { state: string; resume(): Promise<void> };
+    };
+    let shouldAllowResume = false;
+    class SuspendedAudioContext extends origWin.AudioContext {
+      public override state = "suspended";
+      public override async resume(): Promise<void> {
+        if (shouldAllowResume) {
+          this.state = "running";
+        }
+      }
+    }
+    vi.stubGlobal("window", { AudioContext: SuspendedAudioContext });
+
+    const engine = new AudioEngine();
+    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "opening.mp3");
+
+    // Act 1: Remote play arrives while AudioContext is suspended by browser
+    engine.play(1, 0, { source: "remote" });
+    await Promise.resolve();
+
+    // Assert 1: Blocked flag raised, slot does NOT falsely run silently
+    expect(engine.isAudioBlockedByBrowser()).toBe(true);
+    expect(engine.getSlotStatus(1)).toBe("idle");
+    expect(createdSources).toHaveLength(0);
+
+    // Act 2: User clicks PlayMusic to unlock browser AudioContext
+    shouldAllowResume = true;
+    const unlocked = await engine.unlockAudio();
+
+    // Assert 2: Unlocks cleanly and immediately plays the waiting slot
+    expect(unlocked).toBe(true);
+    expect(engine.isAudioBlockedByBrowser()).toBe(false);
+    expect(engine.getSlotStatus(1)).toBe("playing");
+    expect(createdSources).toHaveLength(1);
+  });
 });

@@ -45,12 +45,92 @@ export class WebAudioBackend implements IAudioBackend {
   private slotStartedListeners: Set<(slotId: number, source: PlayTriggerSource) => void> =
     new Set();
   private engineChangeListeners: Set<() => void> = new Set();
+  private audioBlockedListeners: Set<(blocked: boolean) => void> = new Set();
+  private audioBlockedByBrowser = false;
+  private pendingPlay: { slotId: number; fadeMs: number; options?: PlayOptions } | null = null;
+  private unlockListenersBound = false;
   private tickerId: number | null = null;
   private dataL: Uint8Array<ArrayBuffer> | null = null;
   private dataR: Uint8Array<ArrayBuffer> | null = null;
 
+  constructor() {
+    this.bindAutoUnlockListeners();
+  }
+
   public getBackendMode(): AudioBackendMode {
     return "web-audio";
+  }
+
+  private bindAutoUnlockListeners(): void {
+    if (
+      this.unlockListenersBound ||
+      typeof window === "undefined" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return;
+    }
+    this.unlockListenersBound = true;
+    const onFirstGesture = () => {
+      void this.unlockAudio().then((unlocked) => {
+        if (unlocked && typeof window.removeEventListener === "function") {
+          window.removeEventListener("pointerdown", onFirstGesture, true);
+          window.removeEventListener("keydown", onFirstGesture, true);
+        }
+      });
+    };
+    window.addEventListener("pointerdown", onFirstGesture, { capture: true, passive: true });
+    window.addEventListener("keydown", onFirstGesture, { capture: true, passive: true });
+  }
+
+  private setAudioBlocked(blocked: boolean): void {
+    if (this.audioBlockedByBrowser === blocked) return;
+    this.audioBlockedByBrowser = blocked;
+    this.audioBlockedListeners.forEach((fn) => fn(blocked));
+    this.emitEngineChange();
+  }
+
+  private flushPendingPlayIfUnlocked(): void {
+    if (!this.ctx || this.ctx.state !== "running") return;
+    this.setAudioBlocked(false);
+    const pending = this.pendingPlay;
+    if (!pending) return;
+    this.pendingPlay = null;
+    this.play(pending.slotId, pending.fadeMs, pending.options);
+  }
+
+  public isAudioBlockedByBrowser(): boolean {
+    return this.audioBlockedByBrowser;
+  }
+
+  public subscribeAudioBlocked(callback: (blocked: boolean) => void): () => void {
+    this.audioBlockedListeners.add(callback);
+    callback(this.audioBlockedByBrowser);
+    return () => {
+      this.audioBlockedListeners.delete(callback);
+    };
+  }
+
+  public async unlockAudio(): Promise<boolean> {
+    if (typeof window === "undefined") return false;
+    const hasAudioCtx = Boolean(
+      window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    );
+    if (!hasAudioCtx) return false;
+
+    const ctx = this.initContext();
+    if (ctx.state === "suspended") {
+      try {
+        await Promise.resolve(ctx.resume());
+      } catch {
+        // Still blocked until direct gesture
+      }
+    }
+    const unlocked = (ctx.state as string) === "running";
+    if (unlocked) {
+      this.flushPendingPlayIfUnlocked();
+    }
+    return unlocked;
   }
 
   private initContext(): AudioContext {
@@ -59,6 +139,11 @@ export class WebAudioBackend implements IAudioBackend {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: "interactive" });
+      this.ctx.onstatechange = () => {
+        if (this.ctx && this.ctx.state === "running") {
+          this.flushPendingPlayIfUnlocked();
+        }
+      };
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.setValueAtTime(this.masterVolumeValue, this.ctx.currentTime);
 
@@ -81,9 +166,13 @@ export class WebAudioBackend implements IAudioBackend {
       logger.info("Web AudioContext fallback initialized");
     }
     if (this.ctx.state === "suspended") {
-      void Promise.resolve(this.ctx.resume()).catch(() => {
-        // Suspended until user gesture
-      });
+      void Promise.resolve(this.ctx.resume())
+        .then(() => {
+          this.flushPendingPlayIfUnlocked();
+        })
+        .catch(() => {
+          // Suspended until user gesture
+        });
     }
     return this.ctx;
   }
@@ -177,6 +266,22 @@ export class WebAudioBackend implements IAudioBackend {
     const channel = this.getChannel(slotId);
     if (!channel.buffer || channel.status === "playing") return;
 
+    // Guard against silent fake timeline playback when Chromium holds AudioContext suspended
+    if (ctx.state === "suspended") {
+      this.pendingPlay = { slotId, fadeMs, options };
+      this.setAudioBlocked(true);
+      void Promise.resolve(ctx.resume())
+        .then(() => {
+          this.flushPendingPlayIfUnlocked();
+        })
+        .catch(() => {
+          this.setAudioBlocked(true);
+        });
+      logger.warn(`Browser suspended AudioContext for slot #${slotId}; awaiting user gesture`);
+      return;
+    }
+
+    this.setAudioBlocked(false);
     const triggerSource: PlayTriggerSource = options?.source ?? "local";
     if (this.exclusiveMode) {
       for (const [id, ch] of this.channels.entries()) {

@@ -74,6 +74,9 @@ export interface IAudioBackend {
     callback: (slotId: number, source: PlayTriggerSource) => void
   ): () => void;
   subscribeEngineChange(callback: () => void): () => void;
+  subscribeAudioBlocked(callback: (blocked: boolean) => void): () => void;
+  isAudioBlockedByBrowser(): boolean;
+  unlockAudio(): Promise<boolean>;
   checkStopTicker(): void;
   getActivePlayingCount(): number;
   getSlotStatus(slotId: number): PlaybackStatus;

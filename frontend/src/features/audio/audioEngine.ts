@@ -187,6 +187,18 @@ export class AudioEngine implements IAudioBackend {
     return this.backend.subscribeEngineChange(callback);
   }
 
+  public subscribeAudioBlocked(callback: (blocked: boolean) => void): () => void {
+    return this.backend.subscribeAudioBlocked(callback);
+  }
+
+  public isAudioBlockedByBrowser(): boolean {
+    return this.backend.isAudioBlockedByBrowser();
+  }
+
+  public unlockAudio(): Promise<boolean> {
+    return this.backend.unlockAudio();
+  }
+
   public checkStopTicker(): void {
     this.backend.checkStopTicker();
   }

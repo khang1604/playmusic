@@ -184,6 +184,15 @@ export const App: React.FC = () => {
   } | null>(null);
   const [showResetModal, setShowResetModal] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
+  const [isBrowserAudioBlocked, setIsBrowserAudioBlocked] = useState(() =>
+    audioEngine.isAudioBlockedByBrowser()
+  );
+
+  useEffect(() => {
+    return audioEngine.subscribeAudioBlocked((blocked) => {
+      setIsBrowserAudioBlocked(blocked);
+    });
+  }, []);
 
   const dragCounterRef = useRef(0);
   const relinkAudioInputRef = useRef<HTMLInputElement>(null);
@@ -1278,6 +1287,30 @@ export const App: React.FC = () => {
       )}
 
       {/* Top Header Row (Logo + Title + Event Name) */}
+      {isBrowserAudioBlocked && (
+        <div
+          role="alert"
+          onClick={() => void audioEngine.unlockAudio()}
+          className="flex items-center justify-between gap-3 px-5 py-2 bg-amber-500/20 border-b border-amber-500/60 text-amber-200 text-xs font-bold cursor-pointer flex-shrink-0"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+            <span>
+              Trình duyệt đang tạm khóa loa ở tab nền — Bấm 1 lần vào đây để mở khóa âm thanh và tự phát tiếp bài vừa chọn!
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void audioEngine.unlockAudio();
+            }}
+            className="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-[11px] flex-shrink-0 cursor-pointer"
+          >
+            Mở khóa loa
+          </button>
+        </div>
+      )}
       <header className="app-header flex items-center justify-between px-5 py-2.5 bg-slate-950 border-b border-slate-800/80 select-none flex-shrink-0">
         <div className="flex items-center gap-3">
           <img
