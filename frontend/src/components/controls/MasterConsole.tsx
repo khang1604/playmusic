@@ -31,6 +31,7 @@ interface MasterConsoleProps {
   onSavePreset: () => void;
   onLoadPreset: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onTriggerLoadPreset?: () => Promise<boolean>;
+  onTriggerBatchPickAudio?: () => Promise<boolean>;
   onBatchAudioFiles: (files: File[]) => void;
   onAddSlot: () => void;
   onSortByKeymap: () => void;
@@ -63,6 +64,7 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
   onSavePreset,
   onLoadPreset,
   onTriggerLoadPreset,
+  onTriggerBatchPickAudio,
   onBatchAudioFiles,
   onAddSlot,
   onSortByKeymap,
@@ -468,8 +470,18 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
 
         {/* Batch Load Files */}
         <button
-          onClick={() => batchAudioInputRef.current?.click()}
-          title="Chọn nhiều file nhạc để nạp nhanh"
+          onClick={async () => {
+            if (onTriggerBatchPickAudio) {
+              try {
+                const handled = await onTriggerBatchPickAudio();
+                if (handled) return;
+              } catch {
+                // Fallback to browser file input
+              }
+            }
+            batchAudioInputRef.current?.click();
+          }}
+          title="Chọn nhiều file nhạc để nạp nhanh (MP3, WAV, FLAC, OGG, M4A, AAC)"
           className="bottom-action-btn w-full flex items-center justify-center gap-2 px-3 py-3 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-bold transition-colors cursor-pointer min-h-[46px]"
         >
           <FolderPlus className="w-4 h-4 text-indigo-400" />
@@ -480,7 +492,7 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={onSavePreset}
-            title="Lưu kịch bản show (.json)"
+            title="Lưu gói Show (.pmshow kèm nhạc, gọn nhẹ gửi qua Zalo/Drive)"
             className="bottom-action-btn flex items-center justify-center gap-1.5 px-2.5 py-3 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-bold transition-colors cursor-pointer min-h-[46px]"
           >
             <Save className="w-4 h-4 text-emerald-400" />
@@ -498,7 +510,7 @@ export const MasterConsole: React.FC<MasterConsoleProps> = ({
               }
               fileInputRef.current?.click();
             }}
-            title="Mở file kịch bản (.json)"
+            title="Mở file Show (.pmshow hoặc .json cũ)"
             className="bottom-action-btn flex items-center justify-center gap-1.5 px-2.5 py-3 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-bold transition-colors cursor-pointer min-h-[46px]"
           >
             <FolderOpen className="w-4 h-4 text-amber-400" />

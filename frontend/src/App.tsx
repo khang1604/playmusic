@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { UploadCloud, Music, RotateCcw, AlertTriangle } from "lucide-react";
 import { DeckCard } from "./components/deck/DeckCard";
 import { MasterConsole } from "./components/controls/MasterConsole";
-import { audioEngine } from "./features/audio/audioEngine";
+import { audioEngine, isTauriRuntime } from "./features/audio/audioEngine";
 import { useEventLinkBridge } from "./features/eventlink/useEventLinkBridge";
 import { usePlaylistController } from "./features/playlist/usePlaylistController";
 import { DEFAULT_KEYMAPS, sortSlotsByKeymap } from "./utils/slotSorting";
@@ -15,6 +15,11 @@ import {
   blobToBase64,
   base64ToArrayBuffer
 } from "./utils/audioStorage";
+import {
+  pickNativeAudioFiles,
+  pickShowBundleNative,
+  saveShowBundleNative
+} from "./utils/tauriShowBridge";
 import { DeckSlotSchema, EventPresetSchema, type DeckSlotConfig } from "./types";
 
 function generateDefaultSlots(count = 20): DeckSlotConfig[] {
@@ -39,93 +44,98 @@ function generateDefaultSlots(count = 20): DeckSlotConfig[] {
   });
 }
 
+interface RestoredAudioResult {
+  durationSeconds: number;
+  filePath?: string | null;
+}
+
 /**
- * Attempt to restore the audio buffer for a slot from:
- * 1. Tauri native filesystem read (if running in desktop and slot.filePath exists)
- * 2. Same directory as preset file (presetParentDir + slot.fileName)
- * 3. IndexedDB blob cache
+ * Attempt to restore audio for a slot:
+ * - Tauri desktop (Rust Native Engine): loads directly from disk / local cache via
+ *   `audioEngine.loadAudioPath` (zero JS PCM, zero IndexedDB duplication), with one-time
+ *   IndexedDB migration fallback for shows upgraded from v2.1.0.
+ * - Standalone Web Browser: restores from IndexedDB into Web Audio API.
  */
 async function restoreAudioForSlot(
   slot: DeckSlotConfig,
   presetParentDir?: string
-): Promise<AudioBuffer | null> {
-  const isTauri =
-    typeof window !== "undefined" &&
-    Boolean(
-      (window as unknown as { __TAURI_INTERNALS__?: unknown })
-        .__TAURI_INTERNALS__
-    );
+): Promise<RestoredAudioResult | null> {
+  const isRustNative = audioEngine.getBackendMode() === "rust-native";
 
-  // 1. Try reading from disk via Tauri native command
-  if (isTauri) {
-    const { invoke } = await import("@tauri-apps/api/core");
-
-    // Candidate A: slot.filePath
+  if (isRustNative) {
+    // Candidate A: slot.filePath (local disk or app_cache_dir)
     if (slot.filePath) {
       try {
-        const bytes = await invoke<number[] | Uint8Array>("read_audio_file", {
-          filePath: slot.filePath
-        });
-        const uint8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-        const arrayBuf = (uint8.buffer.slice(
-          uint8.byteOffset,
-          uint8.byteOffset + uint8.byteLength
-        ) as unknown) as ArrayBuffer;
-        const buffer = await audioEngine.loadAudioBuffer(
+        const loaded = await audioEngine.loadAudioPath(
           slot.id,
-          arrayBuf,
-          slot.fileName || `slot_${slot.id}`
+          slot.filePath,
+          slot.fileName || `slot_${slot.id}`,
+          slot.cueInSeconds
         );
-        // Cache to IndexedDB for quick access
-        const blob = new Blob([arrayBuf]);
-        await saveSlotAudio(slot.id, blob, slot.fileName || `slot_${slot.id}`);
-        return buffer;
-      } catch (tauriErr) {
+        return {
+          durationSeconds: loaded.durationSeconds,
+          filePath: loaded.cachedPath || slot.filePath
+        };
+      } catch {
         logger.debug(
-          `Could not read stored filePath '${slot.filePath}' for slot #${slot.id}`
+          `Could not load stored filePath '${slot.filePath}' for slot #${slot.id}`
         );
       }
     }
 
-    // Candidate B: Same directory as preset JSON (presetParentDir + slot.fileName)
+    // Candidate B: Same directory as preset file (presetParentDir + slot.fileName)
     if (presetParentDir && slot.fileName) {
       try {
         const sep = presetParentDir.includes("\\") ? "\\" : "/";
         const candidate = `${presetParentDir}${sep}${slot.fileName}`;
-        const bytes = await invoke<number[] | Uint8Array>("read_audio_file", {
-          filePath: candidate
-        });
-        const uint8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-        const arrayBuf = (uint8.buffer.slice(
-          uint8.byteOffset,
-          uint8.byteOffset + uint8.byteLength
-        ) as unknown) as ArrayBuffer;
-        const buffer = await audioEngine.loadAudioBuffer(
+        const loaded = await audioEngine.loadAudioPath(
           slot.id,
-          arrayBuf,
-          slot.fileName
+          candidate,
+          slot.fileName,
+          slot.cueInSeconds
         );
-        const blob = new Blob([arrayBuf]);
-        await saveSlotAudio(slot.id, blob, slot.fileName);
-        slot.filePath = candidate;
-        return buffer;
+        return {
+          durationSeconds: loaded.durationSeconds,
+          filePath: loaded.cachedPath || candidate
+        };
       } catch {
         // Not in preset folder
       }
     }
+
+    // Candidate C: One-time migration from v2.1.0 IndexedDB cache into Rust disk cache
+    try {
+      const cached = await getSlotAudio(slot.id);
+      if (cached) {
+        const arrayBuf = await cached.blob.arrayBuffer();
+        const loaded = await audioEngine.loadAudioBuffer(
+          slot.id,
+          arrayBuf,
+          cached.fileName
+        );
+        return {
+          durationSeconds: loaded.durationSeconds,
+          filePath: loaded.cachedPath || slot.filePath
+        };
+      }
+    } catch (idbErr) {
+      logger.warn(`IndexedDB migration read failed for slot #${slot.id}`, idbErr);
+    }
+
+    return null;
   }
 
-  // 2. Try restoring from IndexedDB cache
+  // Standalone Web Browser fallback: restore from IndexedDB into Web Audio API
   try {
     const cached = await getSlotAudio(slot.id);
     if (cached) {
       const arrayBuf = await cached.blob.arrayBuffer();
-      const buffer = await audioEngine.loadAudioBuffer(
+      const loaded = await audioEngine.loadAudioBuffer(
         slot.id,
         arrayBuf,
         cached.fileName
       );
-      return buffer;
+      return { durationSeconds: loaded.durationSeconds };
     }
   } catch (idbErr) {
     logger.warn(`IndexedDB read failed for slot #${slot.id}`, idbErr);
@@ -199,10 +209,13 @@ export const App: React.FC = () => {
     logger.info("Slots sorted by keymap order");
   }, []);
 
-  // Sync slots to localStorage
+  // Sync slots to localStorage (always strip audioBase64 to prevent RAM/storage bloat)
   useEffect(() => {
     try {
-      localStorage.setItem("playmusic_session_slots", JSON.stringify(slots));
+      const compactSlots = slots.map((s) =>
+        s.audioBase64 ? { ...s, audioBase64: null } : s
+      );
+      localStorage.setItem("playmusic_session_slots", JSON.stringify(compactSlots));
     } catch {
       // Quota exceeded safe ignore
     }
@@ -235,6 +248,9 @@ export const App: React.FC = () => {
         audioEngine.setCueIn(s.id, s.cueInSeconds);
         audioEngine.setVolume(s.id, s.volume);
         audioEngine.setLoop(s.id, s.isLooping);
+        if (s.isMuted) {
+          audioEngine.setMute(s.id, true);
+        }
       });
       audioEngine.setMasterVolume(masterVolume);
       audioEngine.setExclusiveMode(exclusiveMode);
@@ -242,14 +258,21 @@ export const App: React.FC = () => {
       const slotsWithAudio = slots.filter((s) => Boolean(s.fileName));
       if (slotsWithAudio.length === 0) return;
 
-      logger.info(`Đang nạp lại âm thanh cho ${slotsWithAudio.length} slot từ bộ nhớ...`);
+      logger.info(`Đang nạp lại âm thanh cho ${slotsWithAudio.length} slot...`);
       for (const slot of slotsWithAudio) {
         try {
-          const buffer = await restoreAudioForSlot(slot);
-          if (buffer) {
+          const restored = await restoreAudioForSlot(slot);
+          if (restored) {
             setSlots((prev) =>
               prev.map((s) =>
-                s.id === slot.id ? { ...s, durationSeconds: buffer.duration } : s
+                s.id === slot.id
+                  ? {
+                      ...s,
+                      durationSeconds: restored.durationSeconds,
+                      filePath: restored.filePath ?? s.filePath,
+                      audioBase64: null
+                    }
+                  : s
               )
             );
           }
@@ -412,7 +435,7 @@ export const App: React.FC = () => {
     const audioFiles = rawFiles.filter(
       (f) =>
         f.type.startsWith("audio/") ||
-        /\.(mp3|wav|ogg|flac|m4a|aac|wma)$/i.test(f.name)
+        /\.(mp3|wav|ogg|flac|m4a|aac)$/i.test(f.name)
     );
 
     if (audioFiles.length === 0) {
@@ -420,6 +443,7 @@ export const App: React.FC = () => {
       return;
     }
 
+    const useIndexedDb = audioEngine.getBackendMode() === "web-audio";
     logger.info(`Bắt đầu xử lý ${audioFiles.length} file âm thanh`);
 
     const unmatchedFiles: File[] = [];
@@ -433,7 +457,6 @@ export const App: React.FC = () => {
       const cleanBaseName = file.name.replace(/\.[^/.]+$/, "").toLowerCase();
       const filePath = (file as unknown as { path?: string }).path || null;
 
-      // Find an existing slot where fileName matches or label matches
       const targetSlot = slots.find(
         (s) =>
           !matchedSlotIds.has(s.id) &&
@@ -452,16 +475,19 @@ export const App: React.FC = () => {
         });
 
         try {
-          const buffer = await audioEngine.loadAudioFile(targetSlot.id, file);
-          await saveSlotAudio(targetSlot.id, file);
+          const loaded = await audioEngine.loadAudioFile(targetSlot.id, file);
+          if (useIndexedDb) {
+            await saveSlotAudio(targetSlot.id, file);
+          }
           setSlots((prev) =>
             prev.map((s) =>
               s.id === targetSlot.id
                 ? {
                     ...s,
                     fileName: file.name,
-                    filePath: filePath || s.filePath,
-                    durationSeconds: buffer.duration
+                    filePath: loaded.cachedPath || filePath || s.filePath,
+                    audioBase64: null,
+                    durationSeconds: loaded.durationSeconds
                   }
                 : s
             )
@@ -484,7 +510,6 @@ export const App: React.FC = () => {
         const filePath = (file as unknown as { path?: string }).path || null;
         const targetIndex = startSlotIndex + i;
 
-        // Auto-expand: create new slot if index exceeds current count
         if (targetIndex >= workingSlots.length) {
           const nextId =
             workingSlots.length > 0
@@ -518,14 +543,17 @@ export const App: React.FC = () => {
         });
 
         try {
-          const buffer = await audioEngine.loadAudioFile(targetSlot.id, file);
-          await saveSlotAudio(targetSlot.id, file);
+          const loaded = await audioEngine.loadAudioFile(targetSlot.id, file);
+          if (useIndexedDb) {
+            await saveSlotAudio(targetSlot.id, file);
+          }
           workingSlots[targetIndex] = {
             ...targetSlot,
             fileName: file.name,
-            filePath: filePath || targetSlot.filePath,
+            filePath: loaded.cachedPath || filePath || targetSlot.filePath,
+            audioBase64: null,
             label: targetSlot.fileName ? targetSlot.label : cleanLabel,
-            durationSeconds: buffer.duration
+            durationSeconds: loaded.durationSeconds
           };
         } catch (err) {
           logger.error(`Lỗi khi nạp file ${file.name} cho slot #${targetSlot.id}`, err);
@@ -542,10 +570,9 @@ export const App: React.FC = () => {
     }
   };
 
-  // Handle Native OS File Paths dropped onto the Tauri Window
-  const handleNativeDropPaths = async (paths: string[]) => {
+  // Handle Native OS File Paths (Tauri Drag-Drop or Native File Picker) directly in Rust
+  const handleNativeDropPaths = async (paths: string[], explicitStartIdx?: number) => {
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
       const audioExtensions = [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"];
       const audioPaths = paths.filter((p) => {
         const lower = p.toLowerCase();
@@ -556,12 +583,17 @@ export const App: React.FC = () => {
 
       const workingSlots = [...slots];
       const firstEmptyIdx = workingSlots.findIndex((s) => !s.fileName);
-      const startIdx = firstEmptyIdx >= 0 ? firstEmptyIdx : 0;
+      const startIdx =
+        explicitStartIdx !== undefined
+          ? explicitStartIdx
+          : firstEmptyIdx >= 0
+          ? firstEmptyIdx
+          : 0;
 
       setBatchLoadingProgress({
         current: 0,
         total: audioPaths.length,
-        fileName: "Đang nạp file từ máy tính..."
+        fileName: "Đang nạp file qua Rust Audio Engine..."
       });
 
       for (let i = 0; i < audioPaths.length; i++) {
@@ -603,29 +635,20 @@ export const App: React.FC = () => {
         });
 
         try {
-          const bytes = await invoke<number[] | Uint8Array>("read_audio_file", {
-            filePath
-          });
-          const uint8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-          const arrayBuf = (uint8.buffer.slice(
-            uint8.byteOffset,
-            uint8.byteOffset + uint8.byteLength
-          ) as unknown) as ArrayBuffer;
-
-          const buffer = await audioEngine.loadAudioBuffer(
+          const loaded = await audioEngine.loadAudioPath(
             targetSlot.id,
-            arrayBuf,
-            fileName
+            filePath,
+            fileName,
+            targetSlot.cueInSeconds
           );
-          const blob = new Blob([arrayBuf]);
-          await saveSlotAudio(targetSlot.id, blob, fileName);
 
           workingSlots[targetIndex] = {
             ...targetSlot,
             fileName,
-            filePath,
+            filePath: loaded.cachedPath || filePath,
+            audioBase64: null,
             label: targetSlot.fileName ? targetSlot.label : cleanLabel,
-            durationSeconds: buffer.duration
+            durationSeconds: loaded.durationSeconds
           };
         } catch (err) {
           logger.error(`Lỗi khi nạp file ${filePath}`, err);
@@ -637,6 +660,28 @@ export const App: React.FC = () => {
     } catch (err) {
       logger.error("Native drop handler error", err);
       setBatchLoadingProgress(null);
+    }
+  };
+
+  const handleTriggerNativePickFiles = async (startSlotId?: number): Promise<boolean> => {
+    if (!isTauriRuntime()) return false;
+    try {
+      const selectedPaths = await pickNativeAudioFiles();
+      if (selectedPaths === null) return false;
+      if (selectedPaths.length > 0) {
+        const explicitIdx =
+          startSlotId !== undefined
+            ? slots.findIndex((s) => s.id === startSlotId)
+            : undefined;
+        await handleNativeDropPaths(
+          selectedPaths,
+          explicitIdx !== undefined && explicitIdx >= 0 ? explicitIdx : undefined
+        );
+      }
+      return true;
+    } catch (err) {
+      logger.warn("Native pick_audio_files unavailable, falling back to browser file input", err);
+      return false;
     }
   };
 
@@ -710,12 +755,62 @@ export const App: React.FC = () => {
     }
   };
 
-  // Save Event Preset to JSON file with User-Selected Location (Includes embedded audio for full portability)
+  // Save Event Show:
+  // - Tauri Desktop -> streams lightweight `.pmshow` ZIP bundle on disk in Rust (0 MB JS RAM, no Base64)
+  // - Web Browser -> falls back to self-contained JSON preset
   const handleSavePreset = async () => {
     try {
       const cleanEventName = eventName.trim() || "PlayMusic Show";
+      const safeName = cleanEventName.toLowerCase().replace(/[^a-z0-9]/gi, "_") || "show";
 
-      // Package audio into slots as Base64 so the preset is 100% self-contained and portable
+      if (isTauriRuntime()) {
+        const cleanSlots = slots.map((slot) => ({ ...slot, audioBase64: null }));
+        const presetData = {
+          version: "2.2.0",
+          eventName: cleanEventName,
+          createdAt: new Date().toISOString(),
+          slots: cleanSlots,
+          masterVolume,
+          fadeDurationMs,
+          exclusiveMode,
+          playlistSlotIds: playlist.playlistSlotIds,
+          playlistLoop: playlist.playlistLoop
+        };
+        const validated = EventPresetSchema.parse(presetData);
+        const jsonContent = JSON.stringify(validated, null, 2);
+
+        setBatchLoadingProgress({
+          current: 1,
+          total: 1,
+          fileName: "Đang đóng gói Show (.pmshow) trên ổ đĩa..."
+        });
+
+        try {
+          const saved = await saveShowBundleNative(`${safeName}.pmshow`, jsonContent);
+          setBatchLoadingProgress(null);
+          if (saved) {
+            const detail =
+              saved.format === "pmshow"
+                ? `\n• Đã đóng gói ${saved.embeddedCount} bài nhạc vào 1 file duy nhất (gửi thẳng qua Zalo/Drive).` +
+                  (saved.missingCount > 0
+                    ? `\n• Lưu ý: ${saved.missingCount} ô chưa có file nguồn trên đĩa.`
+                    : "")
+                : "\n• Đã lưu file cấu hình metadata (.json).";
+            alert(`Đã lưu Show thành công tại:\n${saved.path}${detail}`);
+            logger.info(`Show saved via Rust bundler: ${saved.path}`, saved);
+          } else {
+            logger.info("User cancelled show save dialog");
+          }
+          return;
+        } catch (tauriErr) {
+          setBatchLoadingProgress(null);
+          logger.error("Rust save_show_bundle failed", tauriErr);
+          alert("Không thể đóng gói file .pmshow. Vui lòng kiểm tra dung lượng ổ đĩa và thử lại!");
+          return;
+        }
+      }
+
+      // Browser Fallback: Package audio into slots as Base64 JSON
       const slotsWithAudio = slots.filter((s) => Boolean(s.fileName));
       if (slotsWithAudio.length > 0) {
         setBatchLoadingProgress({
@@ -744,7 +839,7 @@ export const App: React.FC = () => {
       setBatchLoadingProgress(null);
 
       const presetData = {
-        version: "1.0.0",
+        version: "2.2.0",
         eventName: cleanEventName,
         createdAt: new Date().toISOString(),
         slots: packagedSlots,
@@ -757,36 +852,8 @@ export const App: React.FC = () => {
 
       const validated = EventPresetSchema.parse(presetData);
       const jsonContent = JSON.stringify(validated, null, 2);
-      const safeName = cleanEventName.toLowerCase().replace(/[^a-z0-9]/gi, "_");
-      const filename = `${safeName || "show"}_preset.json`;
+      const filename = `${safeName}_preset.json`;
 
-      // 1. Native Tauri Save (Opens native OS "Save As" file picker dialog)
-      const isTauri =
-        typeof window !== "undefined" &&
-        Boolean(
-          (window as unknown as { __TAURI_INTERNALS__?: unknown })
-            .__TAURI_INTERNALS__
-        );
-      if (isTauri) {
-        try {
-          const { invoke } = await import("@tauri-apps/api/core");
-          const savedPath = await invoke<string | null>("save_preset_file", {
-            defaultFilename: filename,
-            content: jsonContent
-          });
-          if (savedPath) {
-            alert(`Đã lưu file preset sự kiện thành công tại:\n${savedPath}`);
-            logger.info(`Preset saved via Tauri to: ${savedPath}`);
-          } else {
-            logger.info("User cancelled preset save dialog");
-          }
-          return;
-        } catch (tauriErr) {
-          logger.warn("Tauri native save failed, trying browser file picker fallback", tauriErr);
-        }
-      }
-
-      // 2. Modern Browser File System Access API (showSaveFilePicker allows choosing directory)
       if ("showSaveFilePicker" in window) {
         try {
           const handle = await (window as unknown as {
@@ -812,14 +879,12 @@ export const App: React.FC = () => {
           return;
         } catch (pickerErr: unknown) {
           if ((pickerErr as { name?: string })?.name === "AbortError") {
-            // User cancelled file picker dialog
             return;
           }
           logger.warn("showSaveFilePicker failed, falling back to blob anchor", pickerErr);
         }
       }
 
-      // 3. Fallback to standard Blob anchor download
       const blob = new Blob([jsonContent], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -852,7 +917,6 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Map lowercase filename -> absolute path
       const fileMap = new Map<string, string>();
       for (const [name, path] of files) {
         fileMap.set(name.toLowerCase().trim(), path);
@@ -880,34 +944,25 @@ export const App: React.FC = () => {
           });
 
           try {
-            const bytes = await invoke<number[] | Uint8Array>("read_audio_file", {
-              filePath: targetPath
-            });
-            const uint8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const arrayBuf = (uint8.buffer.slice(
-              uint8.byteOffset,
-              uint8.byteOffset + uint8.byteLength
-            ) as unknown) as ArrayBuffer;
-
-            const buffer = await audioEngine.loadAudioBuffer(
+            const loaded = await audioEngine.loadAudioPath(
               slot.id,
-              arrayBuf,
-              slot.fileName
+              targetPath,
+              slot.fileName,
+              slot.cueInSeconds
             );
-            const blob = new Blob([arrayBuf]);
-            await saveSlotAudio(slot.id, blob, slot.fileName);
 
             const idx = updatedSlots.findIndex((s) => s.id === slot.id);
             if (idx !== -1) {
               updatedSlots[idx] = {
                 ...updatedSlots[idx],
-                filePath: targetPath,
-                durationSeconds: buffer.duration
+                filePath: loaded.cachedPath || targetPath,
+                audioBase64: null,
+                durationSeconds: loaded.durationSeconds
               };
             }
             matchedCount++;
           } catch (loadErr) {
-            logger.warn(`Failed to read relinked audio file ${targetPath}`, loadErr);
+            logger.warn(`Failed to load relinked audio file ${targetPath}`, loadErr);
           }
         }
       }
@@ -930,30 +985,32 @@ export const App: React.FC = () => {
   const applyPresetData = async (rawJson: unknown, presetParentDir?: string) => {
     try {
       const parsed = EventPresetSchema.parse(rawJson);
+      const isRustNative = audioEngine.getBackendMode() === "rust-native";
+      const sanitizedSlots = isRustNative
+        ? parsed.slots.map((s) => ({ ...s, audioBase64: null }))
+        : parsed.slots;
 
+      audioEngine.resetAllChannels();
       setEventName(parsed.eventName);
       setMasterVolume(parsed.masterVolume);
       audioEngine.setMasterVolume(parsed.masterVolume);
       setFadeDurationMs(parsed.fadeDurationMs);
       setExclusiveMode(parsed.exclusiveMode);
       audioEngine.setExclusiveMode(parsed.exclusiveMode);
-      setSlots(parsed.slots);
+      setSlots(sanitizedSlots);
       playlist.applyPresetPlaylist(parsed.playlistSlotIds ?? [], parsed.playlistLoop ?? true);
 
       // Update audio engine settings per slot
-      parsed.slots.forEach((s) => {
+      sanitizedSlots.forEach((s) => {
         audioEngine.setVolume(s.id, s.volume);
         audioEngine.setLoop(s.id, s.isLooping);
         audioEngine.setCueIn(s.id, s.cueInSeconds);
-        if (s.isMuted) {
-          audioEngine.toggleMute(s.id);
-        }
+        audioEngine.setMute(s.id, s.isMuted);
       });
 
       logger.info(`Preset loaded: ${parsed.eventName}`);
 
-      // Restore audio buffers for slots with fileName
-      const slotsWithAudio = parsed.slots.filter((s) => Boolean(s.fileName));
+      const slotsWithAudio = sanitizedSlots.filter((s) => Boolean(s.fileName));
       let restoredCount = 0;
 
       if (slotsWithAudio.length > 0) {
@@ -971,11 +1028,37 @@ export const App: React.FC = () => {
             fileName: `Nạp: ${slot.fileName || slot.label}`
           });
 
-          // Priority 1: Embedded audioBase64 in preset file (100% portable)
+          // Desktop Rust mode: files from `.pmshow` or legacy `.json` are already on disk cache
+          if (isRustNative) {
+            try {
+              const restored = await restoreAudioForSlot(slot, presetParentDir);
+              if (restored) {
+                restoredCount++;
+                setSlots((prev) =>
+                  prev.map((s) =>
+                    s.id === slot.id
+                      ? {
+                          ...s,
+                          durationSeconds: restored.durationSeconds,
+                          filePath: restored.filePath ?? s.filePath,
+                          audioBase64: null
+                        }
+                      : s
+                  )
+                );
+                continue;
+              }
+            } catch (restoreErr) {
+              logger.warn(`Could not restore audio for slot #${slot.id}`, restoreErr);
+            }
+            continue;
+          }
+
+          // Browser fallback: Priority 1 — embedded audioBase64
           if (slot.audioBase64) {
             try {
               const arrayBuf = await base64ToArrayBuffer(slot.audioBase64);
-              const buffer = await audioEngine.loadAudioBuffer(
+              const loaded = await audioEngine.loadAudioBuffer(
                 slot.id,
                 arrayBuf,
                 slot.fileName || `slot_${slot.id}`
@@ -986,7 +1069,7 @@ export const App: React.FC = () => {
               setSlots((prev) =>
                 prev.map((s) =>
                   s.id === slot.id
-                    ? { ...s, durationSeconds: buffer.duration, filePath: slot.filePath, audioBase64: slot.audioBase64 }
+                    ? { ...s, durationSeconds: loaded.durationSeconds, audioBase64: null }
                     : s
                 )
               );
@@ -996,13 +1079,13 @@ export const App: React.FC = () => {
             }
           }
 
-          // Priority 2: Check IndexedDB by fileName (if audio was previously cached on this machine)
+          // Browser fallback: Priority 2 — IndexedDB by fileName
           if (slot.fileName) {
             try {
               const cached = await findAudioByFileName(slot.fileName);
               if (cached && cached.blob) {
                 const arrayBuf = await cached.blob.arrayBuffer();
-                const buffer = await audioEngine.loadAudioBuffer(
+                const loaded = await audioEngine.loadAudioBuffer(
                   slot.id,
                   arrayBuf,
                   slot.fileName
@@ -1012,7 +1095,7 @@ export const App: React.FC = () => {
                 setSlots((prev) =>
                   prev.map((s) =>
                     s.id === slot.id
-                      ? { ...s, durationSeconds: buffer.duration }
+                      ? { ...s, durationSeconds: loaded.durationSeconds, audioBase64: null }
                       : s
                   )
                 );
@@ -1022,57 +1105,32 @@ export const App: React.FC = () => {
               logger.debug(`findAudioByFileName failed for slot #${slot.id}`, err);
             }
           }
-
-          // Priority 3: Native desktop disk / preset folder read (if in Tauri)
-          try {
-            const buffer = await restoreAudioForSlot(slot, presetParentDir);
-            if (buffer) {
-              restoredCount++;
-              setSlots((prev) =>
-                prev.map((s) =>
-                  s.id === slot.id
-                    ? { ...s, durationSeconds: buffer.duration, filePath: slot.filePath }
-                    : s
-                )
-              );
-              continue;
-            }
-          } catch (restoreErr) {
-            logger.warn(`Could not restore audio for slot #${slot.id}`, restoreErr);
-          }
         }
 
         setBatchLoadingProgress(null);
       }
 
-      // Allow React to re-render and unmount the progress bar BEFORE showing alert or dialog
       await new Promise((r) => setTimeout(r, 100));
 
       const totalExpected = slotsWithAudio.length;
       if (totalExpected === 0) {
-        alert(`Đã nạp preset "${parsed.eventName}" thành công!`);
+        alert(`Đã nạp Show "${parsed.eventName}" thành công!`);
       } else if (restoredCount === totalExpected) {
         alert(
-          `Đã nạp preset "${parsed.eventName}" thành công!\nTất cả ${restoredCount}/${totalExpected} bài nhạc đã sẵn sàng phát.`
+          `Đã nạp Show "${parsed.eventName}" thành công!\nTất cả ${restoredCount}/${totalExpected} bài nhạc đã sẵn sàng phát.`
         );
       } else {
         const missingCount = totalExpected - restoredCount;
-        const isTauri =
-          typeof window !== "undefined" &&
-          Boolean(
-            (window as unknown as { __TAURI_INTERNALS__?: unknown })
-              .__TAURI_INTERNALS__
-          );
 
-        if (isTauri) {
+        if (isTauriRuntime()) {
           const wantPickFolder = confirm(
-            `Đã nạp cấu hình preset "${parsed.eventName}"!\n` +
+            `Đã nạp cấu hình Show "${parsed.eventName}"!\n` +
             `• Đã khôi phục: ${restoredCount}/${totalExpected} bài\n` +
             `• Chưa có file âm thanh: ${missingCount} bài\n\n` +
             `Bạn có muốn chọn thư mục chứa các file nhạc để PlayMusic tự động kết nối lại toàn bộ không?`
           );
           if (wantPickFolder) {
-            await handleRelinkFromFolder(parsed.slots);
+            await handleRelinkFromFolder(sanitizedSlots);
           }
         } else {
           const wantPickFiles = confirm(
@@ -1090,34 +1148,26 @@ export const App: React.FC = () => {
       logger.error("Failed to parse preset file", err);
       setBatchLoadingProgress(null);
       await new Promise((r) => setTimeout(r, 100));
-      alert("File preset không đúng định dạng. Vui lòng kiểm tra lại cấu trúc file JSON.");
+      alert("File Show không đúng định dạng. Vui lòng kiểm tra lại file .pmshow hoặc .json.");
     }
   };
 
-  // Trigger Open Preset: Native OS file picker in Tauri with automatic fallback
+  // Trigger Open Show: Native OS file picker (.pmshow & legacy .json) in Tauri with browser fallback
   const handleTriggerLoadPreset = async (): Promise<boolean> => {
-    const isTauri =
-      typeof window !== "undefined" &&
-      Boolean(
-        (window as unknown as { __TAURI_INTERNALS__?: unknown })
-          .__TAURI_INTERNALS__
-      );
-
-    if (isTauri) {
+    if (isTauriRuntime()) {
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const res = await invoke<[string, string] | null>("pick_preset_file");
+        const res = await pickShowBundleNative();
         if (res) {
           const [jsonContent, parentDir] = res;
-          const raw = JSON.parse(jsonContent);
+          const raw: unknown = JSON.parse(jsonContent);
           await applyPresetData(raw, parentDir);
           return true;
-        } else {
-          return true; // User cancelled file dialog
         }
+        return true; // User cancelled file dialog
       } catch (err) {
-        logger.warn("Tauri pick_preset_file not available, falling back to file input", err);
-        return false;
+        logger.error("Tauri pick_show_bundle failed", err);
+        alert("Không thể mở file Show (.pmshow / .json). Vui lòng kiểm tra lại file!");
+        return true;
       }
     }
     return false;
@@ -1282,6 +1332,7 @@ export const App: React.FC = () => {
                   const idx = slots.findIndex((s) => s.id === startId);
                   handleBatchLoadFiles(idx >= 0 ? idx : 0, files);
                 }}
+                onTriggerNativePickFiles={(startId) => handleTriggerNativePickFiles(startId)}
                 onDeleteSlot={handleDeleteSlot}
               />
             ))}
@@ -1303,6 +1354,7 @@ export const App: React.FC = () => {
           onSavePreset={handleSavePreset}
           onLoadPreset={handleLoadPreset}
           onTriggerLoadPreset={handleTriggerLoadPreset}
+          onTriggerBatchPickAudio={() => handleTriggerNativePickFiles()}
           onBatchAudioFiles={(files) => {
             const firstEmptyIdx = slots.findIndex((s) => !s.fileName);
             handleBatchLoadFiles(firstEmptyIdx >= 0 ? firstEmptyIdx : 0, files);

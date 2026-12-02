@@ -86,6 +86,7 @@ interface DeckCardProps {
   onTriggerStop?: (slotId: number) => void;
   onUpdateConfig: (updated: Partial<DeckSlotConfig>) => void;
   onBatchDropFiles: (startSlotId: number, files: File[]) => void;
+  onTriggerNativePickFiles?: (startSlotId: number) => Promise<boolean>;
   onDeleteSlot?: (slotId: number) => void;
 }
 
@@ -99,6 +100,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   onTriggerStop,
   onUpdateConfig,
   onBatchDropFiles,
+  onTriggerNativePickFiles,
   onDeleteSlot
 }) => {
   const [runtime, setRuntime] = useState<DeckRuntimeState>({
@@ -106,6 +108,8 @@ export const DeckCard: React.FC<DeckCardProps> = ({
     status: "idle",
     currentTime: 0,
     remainingTime: 0,
+    durationSeconds: 0,
+    hasAudio: false,
     audioBuffer: null
   });
 
@@ -157,7 +161,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
     if (!el) return;
 
     const onWheel = (e: WheelEvent) => {
-      if (!runtimeRef.current.audioBuffer) return;
+      if (!runtimeRef.current.hasAudio || runtimeRef.current.durationSeconds <= 0) return;
       e.preventDefault();
       e.stopPropagation();
       const step = e.shiftKey ? 5 : 2;
@@ -165,7 +169,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
       const nextTime = Math.max(
         0,
         Math.min(
-          runtimeRef.current.audioBuffer.duration,
+          runtimeRef.current.durationSeconds,
           runtimeRef.current.currentTime + delta
         )
       );
@@ -193,10 +197,24 @@ export const DeckCard: React.FC<DeckCardProps> = ({
         status: "idle",
         currentTime: config.cueInSeconds,
         remainingTime: 0,
+        durationSeconds: 0,
+        hasAudio: false,
         audioBuffer: null
       });
     }
   }, [config.fileName, config.cueInSeconds, config.id]);
+
+  const openFileChooser = async () => {
+    if (onTriggerNativePickFiles) {
+      try {
+        const handled = await onTriggerNativePickFiles(config.id);
+        if (handled) return;
+      } catch {
+        // Fallback to browser file input
+      }
+    }
+    fileInputRef.current?.click();
+  };
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -238,11 +256,11 @@ export const DeckCard: React.FC<DeckCardProps> = ({
 
 
   const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!runtime.audioBuffer) return;
+    if (!runtime.hasAudio || runtime.durationSeconds <= 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
     const percentage = Math.max(0, Math.min(1, clickX / rect.width));
-    const targetSeconds = percentage * runtime.audioBuffer.duration;
+    const targetSeconds = percentage * runtime.durationSeconds;
     audioEngine.seek(config.id, targetSeconds);
   };
 
@@ -253,9 +271,10 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   };
 
   const isPlaying = runtime.status === "playing";
-  const progressPercent = runtime.audioBuffer
-    ? Math.min(100, (runtime.currentTime / runtime.audioBuffer.duration) * 100)
-    : 0;
+  const progressPercent =
+    runtime.hasAudio && runtime.durationSeconds > 0
+      ? Math.min(100, (runtime.currentTime / runtime.durationSeconds) * 100)
+      : 0;
 
   return (
     <>
@@ -437,12 +456,12 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             ref={seekBarRef}
             onClick={handleSeek}
             title={
-              runtime.audioBuffer
+              runtime.hasAudio
                 ? "Click hoặc lăn con lăn chuột để tua nhanh/chậm"
                 : "Chưa có file audio"
             }
             className={`group/bar relative w-full h-2 rounded-full overflow-hidden transition-all duration-150 ${
-              runtime.audioBuffer
+              runtime.hasAudio
                 ? "bg-slate-800 cursor-pointer hover:h-2.5"
                 : "bg-slate-900/60 cursor-not-allowed opacity-40"
             }`}
@@ -458,13 +477,13 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             />
 
             {/* Cue Point Marker */}
-            {runtime.audioBuffer && config.cueInSeconds > 0 && (
+            {runtime.hasAudio && runtime.durationSeconds > 0 && config.cueInSeconds > 0 && (
               <div
                 className="absolute top-0 bottom-0 w-1 bg-amber-400 shadow-sm"
                 style={{
                   left: `${Math.min(
                     100,
-                    (config.cueInSeconds / runtime.audioBuffer.duration) * 100
+                    (config.cueInSeconds / runtime.durationSeconds) * 100
                   )}%`
                 }}
                 title={`Cue Point: ${config.cueInSeconds}s`}
@@ -480,17 +499,17 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             {/* Main Play/Pause Trigger Pad - Original Height (py-2), Controlled Medium Width */}
             <button
               onClick={() =>
-                !runtime.audioBuffer ? fileInputRef.current?.click() : togglePlay()
+                !runtime.hasAudio ? void openFileChooser() : togglePlay()
               }
               title={
-                !runtime.audioBuffer
+                !runtime.hasAudio
                   ? `Key: [${config.keymap}] - Click để nạp nhạc`
                   : isPlaying
                   ? `Key: [${config.keymap}] - Click để tạm dừng`
                   : `Key: [${config.keymap}] - Click để phát nhạc`
               }
               className={`min-w-[60px] sm:min-w-[68px] py-2 px-3.5 rounded-lg font-mono font-black tracking-wider transition-all cursor-pointer flex items-center justify-center shadow-md select-none ${
-                !runtime.audioBuffer
+                !runtime.hasAudio
                   ? "bg-slate-800/60 text-slate-400 border border-slate-700/80 hover:bg-slate-800 hover:text-slate-200 text-sm"
                   : isPlaying
                   ? "bg-amber-400 text-black hover:bg-amber-300 ring-2 ring-amber-200 shadow-amber-950/80 text-xs"
@@ -510,7 +529,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             {/* Stop Button - Original Height */}
             <button
               onClick={handleStop}
-              disabled={!runtime.audioBuffer || runtime.status === "idle"}
+              disabled={!runtime.hasAudio || runtime.status === "idle"}
               title="Dừng bài"
               className="p-2 rounded-lg bg-slate-800 hover:bg-rose-900/60 hover:text-rose-300 text-slate-400 disabled:opacity-20 disabled:cursor-not-allowed transition-colors cursor-pointer flex items-center justify-center flex-shrink-0"
             >
@@ -518,9 +537,9 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             </button>
 
             {/* Upload Button */}
-            {!runtime.audioBuffer && (
+            {!runtime.hasAudio && (
               <button
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => void openFileChooser()}
                 title="Chọn file âm thanh"
                 className="p-2 rounded-lg bg-blue-950 hover:bg-blue-900 text-blue-300 border border-blue-800/80 transition-colors cursor-pointer flex items-center justify-center flex-shrink-0"
               >

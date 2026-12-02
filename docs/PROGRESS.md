@@ -1,5 +1,31 @@
 # PLAYMUSIC - PROJECT PROGRESS & MILESTONES
 
+### Session Status [2026-12-02]
+- **Task:** v2.2.0 Rust Native Streaming Audio Engine (`symphonia` + `cpal` + `ringbuf`) & `.pmshow` Portable Bundle (`feat/rust-audio-engine`) | **State:** Implemented & Frontend/Protocol Verified (Rust CI pending push)
+- **Active Directory:** `C:\Project\playmusic`
+- **Target OS:** Ubuntu 24.04 / 26.04 LTS & Windows 10/11 (Tauri v2, 8 GB RAM dual-app with LEDStage)
+
+### v2.2.0 Deliverables (`feat/rust-audio-engine`)
+- [x] **Rust Native Streaming Audio Engine (`src-tauri/src/audio/`):**
+  - `cache.rs`: Content-addressed SHA-256 disk cache (`app_cache_dir/audio-cache/`) via 64 KB streaming copy, strict 6-format allowlist (`mp3`, `wav`, `ogg`, `flac`, `m4a`, `aac`), 250 MB per-file cap, and USB-unplug resilience.
+  - `decoder.rs`: Pure-Rust `symphonia 0.5` probing + 1.5s stereo `f32` PCM prebuffer at `cueInSeconds` (~576 KB/slot -> ~17 MB for 30 slots) + on-demand background streaming decoder feeding a lock-free `ringbuf 0.4` (`HeapRb`) allocated only while actively playing, with stateful linear stereo resampler.
+  - `mixer.rs` & `mod.rs`: Dedicated OS audio-host thread owning `!Send` `cpal::Stream` (`F32`/`I16`/`U16`/`I32`), polyphonic mixing, per-slot fade-out ramps, master volume + smooth `duck_ratio` ramp, exclusive mode, panic mute, atomic Stereo L/R RMS metering, and idle-sleeping `playmusic://audio-tick` + immediate `playmusic://track-ended` telemetry events.
+- [x] **`.pmshow` Portable Show Bundle & Legacy `.json` Compatibility (`src-tauri/src/preset_bundle.rs`):**
+  - Streams single-file `.pmshow` ZIP archives (`CompressionMethod::Stored`) on disk in 64 KB chunks (~0 MB JS RAM, ~33% smaller than Base64 JSON) with anti-ZIP-Slip (`enclosed_name()`, symlink rejection) and anti-ZIP-Bomb (`MAX_ZIP_ENTRY_BYTES = 250 MB`, `MAX_ZIP_TOTAL_BYTES = 2 GB`) guards.
+  - Automatically opens legacy `.json` presets (`v1.0`/`v2.0`/`v2.1`), decoding embedded `audioBase64` directly to disk cache in Rust and stripping `audioBase64: null` before returning lightweight JSON to React.
+  - Added native `pick_audio_files` dialog so desktop loading passes file paths directly to Rust without transferring bytes through WebView.
+- [x] **Dual-Backend Frontend Adapter & UI (`frontend/src/features/audio/`, `DeckCard.tsx`, `MasterConsole.tsx`, `App.tsx`):**
+  - Auto-selects `RustAudioBackend` in Tauri desktop (zero `AudioBuffer` in JS heap, zero Base64 in React state/`localStorage`, one-time migration from v2.1.0 IndexedDB to Rust disk cache) and falls back to `WebAudioBackend` in standalone browser dev mode.
+  - Updated `DeckRuntimeState` (`hasAudio`, `durationSeconds`) and `DeckCard.tsx` to decouple seeking/progress/triggers from `runtime.audioBuffer`.
+- [x] **Automated Tests & Cross-Platform CI (`.github/workflows/ci.yml`):**
+  - Added `frontend/src/__tests__/rustAudioBackend.test.ts` (4 tests) + Rust unit tests across `cache.rs`, `decoder.rs`, `mixer.rs`, `preset_bundle.rs`.
+  - Verified locally: 12/12 protocol tests + 10/10 frontend tests (22/22 total) and `tsc -b && vite build` green.
+  - Added `.github/workflows/ci.yml` running Node/Vitest + `cargo test` + `cargo check --release` on `ubuntu-24.04` and `windows-latest`.
+
+### Next Steps
+1. Push `feat/rust-audio-engine` (with user authorization) to run GitHub Actions Rust CI (`ubuntu-24.04` & `windows-latest`) since `cargo` is not installed on this Windows host.
+2. Merge to `main` and tag `v2.2.0` once CI passes to publish cross-platform installers.
+
 ### Session Status [2026-12-01]
 - **Task:** Release v2.1.0 — Standalone EventLink Bridge (`EcosystemStatusCard` in `MasterConsole`) | **State:** Released
 - **Active Directory:** `C:\Project\playmusic`

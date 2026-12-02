@@ -1,6 +1,6 @@
 [package]
 name = "playmusic"
-version = "2.1.0"
+version = "2.2.0"
 description = "Live Event Audio Cue & Polyphonic Soundboard Workstation"
 authors = ["PlayMusic Studio Team"]
 edition = "2021"
@@ -16,3 +16,19 @@ serde_json = "1.0"
 rfd = "0.15"
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "sync", "time"] }
 eventlink-rs = { path = "../packages/eventlink-protocol" }
+cpal = "0.15"
+ringbuf = "0.4"
+symphonia = { version = "0.5", default-features = false, features = [
+  "mp3",
+  "wav",
+  "flac",
+  "ogg",
+  "vorbis",
+  "isomp4",
+  "aac",
+  "alac",
+  "pcm",
+] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+base64 = "0.22"

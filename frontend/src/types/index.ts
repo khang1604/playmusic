@@ -9,6 +9,8 @@ export interface DeckRuntimeState {
   status: PlaybackStatus;
   currentTime: number;
   remainingTime: number;
+  durationSeconds: number;
+  hasAudio: boolean;
   audioBuffer: AudioBuffer | null;
 }
 
