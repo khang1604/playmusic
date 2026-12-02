@@ -208,7 +208,7 @@ export function useEventLinkBridge({
     const startWebSocketClient = () => {
       browserClient = new EventLinkBrowserClient({
         peerId: peerIdRef.current,
-        appName: "PlayMusic Studio",
+        appName: "PlayMusic Pro",
         role: "playmusic",
         version: EVENTLINK_PROTOCOL_VERSION,
         capabilities: PLAYMUSIC_CAPABILITIES,

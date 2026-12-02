@@ -1286,11 +1286,16 @@ export const App: React.FC = () => {
             className="w-8 h-8 rounded-lg shadow-lg shadow-blue-500/20 hover:scale-105 transition-transform"
           />
           <div>
-            <h1 className="text-sm font-black tracking-wider uppercase bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
-              PlayMusic Studio
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm font-black tracking-wider uppercase bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
+                PlayMusic Pro
+              </h1>
+              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold tracking-wider uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
+                v2.2 · RUST
+              </span>
+            </div>
             <p className="text-[10px] text-slate-500 font-mono tracking-tight">
-              LIVE EVENT AUDIO WORKSTATION
+              RUST STREAMING AUDIO &amp; EVENTLINK WORKSTATION
             </p>
           </div>
         </div>

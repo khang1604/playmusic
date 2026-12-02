@@ -107,7 +107,7 @@ pub fn build_peer_config(config: &EventLinkBridgeConfig) -> EventLinkPeerConfig 
     let short_id = token_suffix.get(..8).unwrap_or("desktop");
     let peer_id = format!("playmusic-{}", short_id);
 
-    let mut peer_cfg = EventLinkPeerConfig::new(peer_id, "PlayMusic Studio", AppRole::PlayMusic);
+    let mut peer_cfg = EventLinkPeerConfig::new(peer_id, "PlayMusic Pro", AppRole::PlayMusic);
     peer_cfg.capabilities = vec![
         "audio.decks".to_string(),
         "audio.duck".to_string(),

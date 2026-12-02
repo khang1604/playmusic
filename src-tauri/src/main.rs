@@ -128,7 +128,7 @@ fn main() {
             let cache_root = app
                 .path()
                 .app_cache_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("playmusic-cache"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("playmusic-pro-cache"));
             let _ = fs::create_dir_all(&cache_root);
 
             let audio_state = AudioEngineState::new(cache_root);

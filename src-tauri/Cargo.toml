@@ -1,7 +1,7 @@
 [package]
-name = "playmusic"
+name = "playmusic-pro"
 version = "2.2.0"
-description = "Live Event Audio Cue & Polyphonic Soundboard Workstation"
+description = "PlayMusic Pro — Low-RAM Rust Streaming Audio & EventLink Stage Workstation"
 authors = ["PlayMusic Studio Team"]
 edition = "2021"
 

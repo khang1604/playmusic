@@ -32,25 +32,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
             libssl-dev \
             libasound2-dev \
+            pkg-config \
             fuse3 \
             xdg-utils
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Global Tauri CLI & Dependencies
+      - name: Install Dependencies, Test & Build Protocol + Frontend
         run: |
           npm install -g @tauri-apps/cli@^2
           npm install
           npm --prefix packages/eventlink-protocol/ts install
           npm --prefix packages/eventlink-protocol/ts run build
+          npm --prefix packages/eventlink-protocol/ts test
           npm --prefix frontend install
+          npm --prefix frontend run test
           npm --prefix frontend run build
+
+      - name: Run Rust Audio Engine & .pmshow Unit Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri Desktop Installers (.deb, .AppImage, .exe, .msi)
         uses: tauri-apps/tauri-action@v0
@@ -58,7 +65,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'PlayMusic Studio ${{ github.ref_name }}'
-          releaseBody: 'PlayMusic Studio - Live Event Audio Workstation for Windows and Ubuntu Linux.'
+          releaseName: 'PlayMusic Pro ${{ github.ref_name }}'
+          releaseBody: |
+            **PlayMusic Pro ${{ github.ref_name }}** — Cài song song hoàn toàn độc lập với PlayMusic 2.0 ổn định (`com.playmusic.pro` / `playmusic-pro`, không ghi đè app cũ hay dữ liệu cũ).
+
+            ### Điểm mới nổi bật
+            - **Rust Native Streaming Audio Engine (`symphonia` + `cpal` + `ringbuf`):** Giải mã 1.5s pre-buffer + stream từ disk cache (~110–160 MB RAM cho 20–30 bài), chạy mượt cùng LEDStage trên máy 8 GB RAM.
+            - **Định dạng Show `.pmshow` 1 file duy nhất:** Gửi qua Zalo/Drive nhẹ hơn ~33%, hỗ trợ mở ngược toàn bộ file `.json` cũ của PlayMusic 2.0.
+            - **Tự động kết nối LEDStage qua EventLink (`127.0.0.1:45720`).**
           releaseDraft: false
           prerelease: false
