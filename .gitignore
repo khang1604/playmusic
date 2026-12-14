@@ -35,6 +35,8 @@ coverage/
 .turbo/
 target/
 src-tauri/target/
+src-tauri/gen/
+src-tauri/Cargo.lock
 *.tsbuildinfo
 
 # Agent Knowledge & Cache Artifacts

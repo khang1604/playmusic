@@ -1,13 +1,13 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=PlayMusic Studio
-Comment=Live Event Audio Cue & Polyphonic Soundboard Workstation
-Exec=playmusic %U
-Icon=playmusic
+Name=PlayMusic Pro
+Comment=Low-RAM Rust Streaming Audio & EventLink Stage Workstation
+Exec=playmusic-pro %U
+Icon=playmusic-pro
 Terminal=false
 Categories=AudioVideo;Audio;Player;Mixer;
-Keywords=audio;soundboard;cue;event;music;player;
+Keywords=audio;soundboard;cue;event;music;player;eventlink;
 StartupNotify=true
-StartupWMClass=playmusic
-MimeType=audio/mpeg;audio/wav;audio/ogg;audio/flac;audio/mp4;audio/aac;
+StartupWMClass=playmusic-pro
+MimeType=audio/mpeg;audio/wav;audio/ogg;audio/flac;audio/mp4;audio/aac;application/x-pmshow;

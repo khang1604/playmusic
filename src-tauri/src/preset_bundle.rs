@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -24,7 +24,8 @@ const STREAM_BUF_BYTES: usize = 64 * 1024;
 const MAX_BUNDLE_JSON_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LEGACY_JSON_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = MAX_AUDIO_FILE_BYTES;
-const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const ZIP64_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,13 +109,31 @@ fn strip_data_uri_prefix(raw: &str) -> &str {
     }
 }
 
-/// Streams a portable `.pmshow` ZIP archive (Stored mode) directly to disk
-/// without loading full audio payloads or Base64 strings into RAM.
+/// Streams a portable `.pmshow` ZIP archive (Stored mode, auto-ZIP64 when >= 2 GiB)
+/// directly to disk without loading full audio payloads or Base64 strings into RAM.
 pub fn write_pmshow_bundle(dest_path: &Path, preset_json: &str) -> Result<BundleSaveResult, String> {
+    write_pmshow_bundle_with_limits(
+        dest_path,
+        preset_json,
+        MAX_ZIP_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+        false,
+    )
+}
+
+pub fn write_pmshow_bundle_with_limits(
+    dest_path: &Path,
+    preset_json: &str,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    force_zip64: bool,
+) -> Result<BundleSaveResult, String> {
     let mut root: Value = serde_json::from_str(preset_json)
         .map_err(|e| format!("Invalid preset JSON payload: {}", e))?;
 
     let mut audio_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_entries: HashSet<String> = HashSet::new();
+    let mut planned_audio_bytes: u64 = 0;
     let mut missing_count: usize = 0;
 
     if let Some(slots) = root.get_mut("slots").and_then(|v| v.as_array_mut()) {
@@ -136,17 +155,39 @@ pub fn write_pmshow_bundle(dest_path: &Path, preset_json: &str) -> Result<Bundle
                 .map(PathBuf::from);
 
             if let Some(src) = file_path {
-                if validate_source_audio_path(&src).is_ok() {
-                    let display_name = file_name
-                        .as_deref()
-                        .or_else(|| src.file_name().and_then(|s| s.to_str()))
-                        .unwrap_or("track.mp3");
-                    let safe_name = sanitize_filename(display_name);
-                    let entry_name = format!("audio/slot_{}_{}", slot_id, safe_name);
-                    obj.insert("bundleFile".to_string(), Value::String(entry_name.clone()));
-                    audio_entries.push((entry_name, src));
-                } else if file_name.is_some() {
-                    missing_count += 1;
+                let display_name = file_name
+                    .as_deref()
+                    .or_else(|| src.file_name().and_then(|s| s.to_str()))
+                    .unwrap_or("track.mp3");
+
+                match validate_source_audio_path(&src) {
+                    Ok((_ext, file_size)) => {
+                        if file_size > max_entry_bytes {
+                            return Err(format!(
+                                "File nhạc '{}' ({:.1} MB) vượt giới hạn tối đa {} MB mỗi file.",
+                                display_name,
+                                file_size as f64 / (1024.0 * 1024.0),
+                                max_entry_bytes / (1024 * 1024)
+                            ));
+                        }
+                        let safe_name = sanitize_filename(display_name);
+                        let mut entry_name = format!("audio/slot_{}_{}", slot_id, safe_name);
+                        let mut dup_idx = 2usize;
+                        while !seen_entries.insert(entry_name.clone()) {
+                            entry_name = format!("audio/slot_{}_{}_{}", slot_id, dup_idx, safe_name);
+                            dup_idx += 1;
+                        }
+                        planned_audio_bytes = planned_audio_bytes.saturating_add(file_size);
+                        obj.insert("bundleFile".to_string(), Value::String(entry_name.clone()));
+                        audio_entries.push((entry_name, src));
+                    }
+                    Err(err) => {
+                        if src.exists() {
+                            return Err(format!("Không thể đóng gói '{}': {}", display_name, err));
+                        } else if file_name.is_some() {
+                            missing_count += 1;
+                        }
+                    }
                 }
             } else if file_name.is_some() {
                 missing_count += 1;
@@ -156,55 +197,89 @@ pub fn write_pmshow_bundle(dest_path: &Path, preset_json: &str) -> Result<Bundle
 
     let manifest_bytes = serde_json::to_vec_pretty(&root)
         .map_err(|e| format!("Failed serializing bundle manifest: {}", e))?;
+    let planned_total = (manifest_bytes.len() as u64).saturating_add(planned_audio_bytes);
+    if planned_total > max_total_bytes {
+        return Err(format!(
+            "Tổng dung lượng gói Show ({:.1} MB) vượt giới hạn tối đa {:.0} MB của file .pmshow.",
+            planned_total as f64 / (1024.0 * 1024.0),
+            max_total_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
 
     let tmp_path = dest_path.with_extension("pmshow.tmp");
     let out_file = File::create(&tmp_path)
         .map_err(|e| format!("Failed creating bundle file '{}': {}", tmp_path.display(), e))?;
     let mut zip = ZipWriter::new(BufWriter::new(out_file));
-    let stored_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let use_zip64 = force_zip64 || planned_total >= ZIP64_THRESHOLD_BYTES;
+    let stored_opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(use_zip64);
 
-    zip.start_file(BUNDLE_MANIFEST_NAME, stored_opts)
-        .map_err(|e| format!("Failed writing bundle manifest header: {}", e))?;
-    zip.write_all(&manifest_bytes)
-        .map_err(|e| format!("Failed writing bundle manifest body: {}", e))?;
+    if let Err(err) = (|| -> Result<(), String> {
+        zip.start_file(BUNDLE_MANIFEST_NAME, stored_opts)
+            .map_err(|e| format!("Failed writing bundle manifest header: {}", e))?;
+        zip.write_all(&manifest_bytes)
+            .map_err(|e| format!("Failed writing bundle manifest body: {}", e))?;
 
-    let mut copy_buf = vec![0u8; STREAM_BUF_BYTES];
-    for (entry_name, src_path) in &audio_entries {
-        zip.start_file(entry_name, stored_opts)
-            .map_err(|e| format!("Failed starting audio entry '{}': {}", entry_name, e))?;
-        let mut reader = File::open(src_path)
-            .map_err(|e| format!("Failed reading audio '{}': {}", src_path.display(), e))?;
-        let mut written: u64 = 0;
-        loop {
-            let n = reader
-                .read(&mut copy_buf)
-                .map_err(|e| format!("Failed streaming audio '{}': {}", src_path.display(), e))?;
-            if n == 0 {
-                break;
+        let mut total_written: u64 = manifest_bytes.len() as u64;
+        let mut copy_buf = vec![0u8; STREAM_BUF_BYTES];
+
+        for (entry_name, src_path) in &audio_entries {
+            zip.start_file(entry_name, stored_opts)
+                .map_err(|e| format!("Failed starting audio entry '{}': {}", entry_name, e))?;
+            let mut reader = File::open(src_path)
+                .map_err(|e| format!("Failed reading audio '{}': {}", src_path.display(), e))?;
+            let mut written: u64 = 0;
+            loop {
+                let n = reader
+                    .read(&mut copy_buf)
+                    .map_err(|e| format!("Failed streaming audio '{}': {}", src_path.display(), e))?;
+                if n == 0 {
+                    break;
+                }
+                written = written.saturating_add(n as u64);
+                total_written = total_written.saturating_add(n as u64);
+                if written > max_entry_bytes {
+                    return Err(format!("Audio file '{}' exceeds bundle entry limit", entry_name));
+                }
+                if total_written > max_total_bytes {
+                    return Err(format!(
+                        "Bundle total exceeds safety limit ({} bytes)",
+                        max_total_bytes
+                    ));
+                }
+                zip.write_all(&copy_buf[..n])
+                    .map_err(|e| format!("Failed writing audio entry '{}': {}", entry_name, e))?;
             }
-            written = written.saturating_add(n as u64);
-            if written > MAX_ZIP_ENTRY_BYTES {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Audio file '{}' exceeds bundle entry limit", entry_name));
-            }
-            zip.write_all(&copy_buf[..n])
-                .map_err(|e| format!("Failed writing audio entry '{}': {}", entry_name, e))?;
         }
+        Ok(())
+    })() {
+        drop(zip);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    let mut writer = zip
-        .finish()
-        .map_err(|e| format!("Failed finalizing .pmshow archive: {}", e))?;
-    writer
-        .flush()
-        .map_err(|e| format!("Failed flushing .pmshow archive: {}", e))?;
+    let mut writer = match zip.finish() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed finalizing .pmshow archive: {}", e));
+        }
+    };
+    if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed flushing .pmshow archive: {}", e));
+    }
     drop(writer);
 
     if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
     }
-    fs::rename(&tmp_path, dest_path)
-        .map_err(|e| format!("Failed moving bundle into '{}': {}", dest_path.display(), e))?;
+    if let Err(e) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed moving bundle into '{}': {}", dest_path.display(), e));
+    }
 
     Ok(BundleSaveResult {
         path: dest_path.to_string_lossy().to_string(),
@@ -677,6 +752,90 @@ mod tests {
         assert!(slot["audioBase64"].is_null());
         let extracted_path = PathBuf::from(slot["filePath"].as_str().unwrap());
         assert_eq!(fs::read(extracted_path).unwrap(), raw_audio);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_oversized_pmshow_bundle_before_writing() {
+        let base = temp_test_dir("oversized_write");
+        let audio_src = base.join("large_track.mp3");
+        fs::write(&audio_src, vec![0x55u8; 2048]).unwrap();
+
+        let preset_json = serde_json::json!({
+            "version": "2.2.1",
+            "eventName": "Oversized Show",
+            "slots": [{
+                "id": 1,
+                "keymap": "1",
+                "label": "Large Track",
+                "fileName": "large_track.mp3",
+                "filePath": audio_src.to_string_lossy()
+            }]
+        })
+        .to_string();
+
+        let bundle_path = base.join("too_big.pmshow");
+        let tmp_path = bundle_path.with_extension("pmshow.tmp");
+        let err = write_pmshow_bundle_with_limits(&bundle_path, &preset_json, 4096, 1024, false)
+            .unwrap_err();
+        assert!(err.contains("vượt giới hạn") || err.contains("limit"));
+        assert!(!bundle_path.exists());
+        assert!(!tmp_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn roundtrips_zip64_and_deduplicates_duplicate_slot_entries() {
+        let base = temp_test_dir("zip64_dedup");
+        let track_a = base.join("dup.mp3");
+        let sub_dir = base.join("alt");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let track_b = sub_dir.join("dup.mp3");
+        fs::write(&track_a, b"FIRST_TRACK_BYTES").unwrap();
+        fs::write(&track_b, b"SECOND_TRACK_BYTES").unwrap();
+
+        let preset_json = serde_json::json!({
+            "version": "2.2.1",
+            "eventName": "Dup Zip64 Show",
+            "slots": [
+                {
+                    "id": 1,
+                    "keymap": "1",
+                    "label": "Dup A",
+                    "fileName": "dup.mp3",
+                    "filePath": track_a.to_string_lossy()
+                },
+                {
+                    "id": 1,
+                    "keymap": "2",
+                    "label": "Dup B",
+                    "fileName": "dup.mp3",
+                    "filePath": track_b.to_string_lossy()
+                }
+            ]
+        })
+        .to_string();
+
+        let bundle_path = base.join("zip64_show.pmshow");
+        let report = write_pmshow_bundle_with_limits(
+            &bundle_path,
+            &preset_json,
+            MAX_ZIP_ENTRY_BYTES,
+            MAX_ZIP_TOTAL_BYTES,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.embedded_count, 2);
+
+        let (unpacked_json, _) = load_show_file(&bundle_path, &base.join("cache")).unwrap();
+        let parsed: Value = serde_json::from_str(&unpacked_json).unwrap();
+        let path0 = PathBuf::from(parsed["slots"][0]["filePath"].as_str().unwrap());
+        let path1 = PathBuf::from(parsed["slots"][1]["filePath"].as_str().unwrap());
+        assert_ne!(path0, path1);
+        assert_eq!(fs::read(path0).unwrap(), b"FIRST_TRACK_BYTES");
+        assert_eq!(fs::read(path1).unwrap(), b"SECOND_TRACK_BYTES");
 
         let _ = fs::remove_dir_all(&base);
     }

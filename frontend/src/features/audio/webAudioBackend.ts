@@ -1,4 +1,5 @@
 import { logger } from "../../utils/logger";
+import { resolveSlotDisplayLabel } from "../../utils/slotLabel";
 import type {
   DeckRuntimeState,
   DeckSlotConfig,
@@ -26,7 +27,18 @@ interface WebChannel {
   isMuted: boolean;
   isLooping: boolean;
   cueInSeconds: number;
+  cueOutSeconds: number;
   listeners: Set<(state: DeckRuntimeState) => void>;
+}
+
+function resolveEffectiveEnd(durationSeconds: number, cueInSeconds: number, cueOutSeconds: number): number {
+  const safeDur = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
+  const safeIn = Number.isFinite(cueInSeconds) && cueInSeconds > 0 ? cueInSeconds : 0;
+  const safeOut = Number.isFinite(cueOutSeconds) && cueOutSeconds > 0 ? cueOutSeconds : 0;
+  if (safeOut > safeIn + 0.01 && (safeDur <= 0 || safeOut < safeDur)) {
+    return safeOut;
+  }
+  return safeDur;
 }
 
 const TICKER_THROTTLE_MS = 100;
@@ -197,6 +209,7 @@ export class WebAudioBackend implements IAudioBackend {
         isMuted: false,
         isLooping: false,
         cueInSeconds: 0,
+        cueOutSeconds: 0,
         listeners: new Set()
       };
       this.channels.set(slotId, channel);
@@ -261,6 +274,47 @@ export class WebAudioBackend implements IAudioBackend {
     channel.source = null;
   }
 
+  private getEffectiveEnd(channel: WebChannel): number {
+    const dur = channel.buffer ? channel.buffer.duration : 0;
+    return resolveEffectiveEnd(dur, channel.cueInSeconds, channel.cueOutSeconds);
+  }
+
+  private startBufferSource(channel: WebChannel, startOffset: number): void {
+    if (!this.ctx || !channel.buffer) return;
+    const source = this.ctx.createBufferSource();
+    source.buffer = channel.buffer;
+    source.loop = channel.isLooping;
+    source.connect(channel.gainNode);
+
+    const dur = channel.buffer.duration;
+    const effectiveEnd = this.getEffectiveEnd(channel);
+    if (channel.isLooping) {
+      source.loopStart = channel.cueInSeconds;
+      source.loopEnd = effectiveEnd > channel.cueInSeconds + 0.01 ? effectiveEnd : dur;
+    }
+
+    source.onended = () => {
+      if (channel.source === source && channel.status === "playing" && !channel.isLooping) {
+        channel.source = null;
+        channel.status = "idle";
+        channel.pausedAt = channel.cueInSeconds;
+        this.notify(channel);
+        this.checkStopTicker();
+        this.emitTrackEnded(channel.id);
+      }
+    };
+
+    if (!channel.isLooping && effectiveEnd > 0 && effectiveEnd < dur - 0.001) {
+      const remainingPlayDuration = Math.max(0.001, effectiveEnd - startOffset);
+      source.start(0, startOffset, remainingPlayDuration);
+    } else {
+      source.start(0, startOffset);
+    }
+
+    channel.source = source;
+    channel.startedAt = this.ctx.currentTime - startOffset;
+  }
+
   public play(slotId: number, fadeMs = 0, options?: PlayOptions): void {
     const ctx = this.initContext();
     const channel = this.getChannel(slotId);
@@ -293,33 +347,16 @@ export class WebAudioBackend implements IAudioBackend {
 
     this.detachSource(channel);
 
-    const source = ctx.createBufferSource();
-    source.buffer = channel.buffer;
-    source.loop = channel.isLooping;
-    source.connect(channel.gainNode);
-
+    const effectiveEnd = this.getEffectiveEnd(channel);
     let offset =
       channel.status === "paused" && channel.pausedAt > 0
         ? channel.pausedAt
         : channel.cueInSeconds;
-    if (offset >= channel.buffer.duration) {
-      offset = 0;
+    if (effectiveEnd > 0 && offset >= effectiveEnd) {
+      offset = channel.cueInSeconds < effectiveEnd ? channel.cueInSeconds : 0;
     }
 
-    source.onended = () => {
-      if (channel.source === source && channel.status === "playing" && !channel.isLooping) {
-        channel.source = null;
-        channel.status = "idle";
-        channel.pausedAt = channel.cueInSeconds;
-        this.notify(channel);
-        this.checkStopTicker();
-        this.emitTrackEnded(slotId);
-      }
-    };
-
-    source.start(0, offset);
-    channel.source = source;
-    channel.startedAt = ctx.currentTime - offset;
+    this.startBufferSource(channel, offset);
     channel.status = "playing";
     this.updateGain(channel);
     this.notify(channel);
@@ -334,8 +371,7 @@ export class WebAudioBackend implements IAudioBackend {
 
     const activeSource = channel.source;
     activeSource.onended = null;
-    const elapsed = ctx.currentTime - channel.startedAt;
-    channel.pausedAt = channel.buffer ? elapsed % channel.buffer.duration : elapsed;
+    channel.pausedAt = this.getRuntimeState(channel).currentTime;
 
     const finalize = () => {
       try {
@@ -403,32 +439,17 @@ export class WebAudioBackend implements IAudioBackend {
   }
 
   public seek(slotId: number, targetTimeSeconds: number): void {
-    const ctx = this.initContext();
+    this.initContext();
     const channel = this.getChannel(slotId);
     if (!channel.buffer) return;
 
-    const clampedTime = Math.max(0, Math.min(targetTimeSeconds, channel.buffer.duration));
+    const effectiveEnd = this.getEffectiveEnd(channel);
+    const clampedTime = Math.max(0, Math.min(targetTimeSeconds, effectiveEnd));
     channel.pausedAt = clampedTime;
 
     if (channel.status === "playing") {
       this.detachSource(channel);
-      const source = ctx.createBufferSource();
-      source.buffer = channel.buffer;
-      source.loop = channel.isLooping;
-      source.connect(channel.gainNode);
-      source.onended = () => {
-        if (channel.source === source && channel.status === "playing" && !channel.isLooping) {
-          channel.source = null;
-          channel.status = "idle";
-          channel.pausedAt = channel.cueInSeconds;
-          this.notify(channel);
-          this.checkStopTicker();
-          this.emitTrackEnded(slotId);
-        }
-      };
-      source.start(0, clampedTime);
-      channel.source = source;
-      channel.startedAt = ctx.currentTime - clampedTime;
+      this.startBufferSource(channel, clampedTime);
       channel.status = "playing";
       this.updateGain(channel);
     }
@@ -488,12 +509,28 @@ export class WebAudioBackend implements IAudioBackend {
     const channel = this.channels.get(slotId);
     if (!channel) return;
     this.detachSource(channel);
-    try {
-      channel.gainNode.disconnect();
-    } catch {
-      // Safe to ignore
+    channel.buffer = null;
+    channel.status = "idle";
+    channel.startedAt = 0;
+    channel.pausedAt = 0;
+    channel.cueInSeconds = 0;
+    channel.cueOutSeconds = 0;
+    channel.isLooping = false;
+    channel.isMuted = false;
+    channel.volume = 1.0;
+    this.updateGain(channel);
+    this.checkStopTicker();
+    this.notify(channel);
+
+    // Keep channel entry alive while DeckCard still subscribes so reloading into the same slot keeps receiving updates.
+    if (channel.listeners.size === 0) {
+      try {
+        channel.gainNode.disconnect();
+      } catch {
+        // Safe to ignore
+      }
+      this.channels.delete(slotId);
     }
-    this.channels.delete(slotId);
   }
 
   public resetAllChannels(): void {
@@ -505,6 +542,7 @@ export class WebAudioBackend implements IAudioBackend {
       channel.startedAt = 0;
       channel.pausedAt = 0;
       channel.cueInSeconds = 0;
+      channel.cueOutSeconds = 0;
       channel.isLooping = false;
       channel.isMuted = false;
       channel.volume = 1.0;
@@ -538,15 +576,47 @@ export class WebAudioBackend implements IAudioBackend {
     channel.isLooping = isLooping;
     if (channel.source) {
       channel.source.loop = isLooping;
+      if (isLooping && channel.buffer) {
+        const effectiveEnd = this.getEffectiveEnd(channel);
+        channel.source.loopStart = channel.cueInSeconds;
+        channel.source.loopEnd =
+          effectiveEnd > channel.cueInSeconds + 0.01 ? effectiveEnd : channel.buffer.duration;
+      }
     }
     this.notify(channel);
   }
 
   public setCueIn(slotId: number, seconds: number): void {
     const channel = this.getChannel(slotId);
-    channel.cueInSeconds = Math.max(0, seconds);
+    channel.cueInSeconds = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
     if (channel.status === "idle") {
       channel.pausedAt = channel.cueInSeconds;
+    }
+    if (channel.source && channel.isLooping && channel.buffer) {
+      const effectiveEnd = this.getEffectiveEnd(channel);
+      channel.source.loopStart = channel.cueInSeconds;
+      channel.source.loopEnd =
+        effectiveEnd > channel.cueInSeconds + 0.01 ? effectiveEnd : channel.buffer.duration;
+    }
+    this.notify(channel);
+  }
+
+  public setCueOut(slotId: number, seconds: number): void {
+    const channel = this.getChannel(slotId);
+    channel.cueOutSeconds = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+    if (channel.status === "playing" && channel.buffer) {
+      const effectiveEnd = this.getEffectiveEnd(channel);
+      const currentPos = this.getRuntimeState(channel).currentTime;
+      this.detachSource(channel);
+      if (!channel.isLooping && effectiveEnd > 0 && currentPos >= effectiveEnd) {
+        channel.status = "idle";
+        channel.pausedAt = channel.cueInSeconds;
+        this.notify(channel);
+        this.checkStopTicker();
+        this.emitTrackEnded(slotId);
+        return;
+      }
+      this.startBufferSource(channel, Math.min(currentPos, effectiveEnd));
     }
     this.notify(channel);
   }
@@ -611,15 +681,20 @@ export class WebAudioBackend implements IAudioBackend {
         const state = this.getRuntimeState(channel);
         remainingSeconds = Math.round(state.remainingTime * 100) / 100;
       } else if (durationSeconds > 0) {
+        const effectiveEnd = resolveEffectiveEnd(
+          durationSeconds,
+          slot.cueInSeconds,
+          slot.cueOutSeconds ?? 0
+        );
         remainingSeconds = Math.max(
           0,
-          Math.round((durationSeconds - slot.cueInSeconds) * 100) / 100
+          Math.round((effectiveEnd - slot.cueInSeconds) * 100) / 100
         );
       }
 
       return {
         id: slot.id,
-        label: slot.label,
+        label: resolveSlotDisplayLabel(slot),
         keymap: slot.keymap,
         color: slot.color,
         status: channel ? channel.status : "idle",
@@ -698,13 +773,22 @@ export class WebAudioBackend implements IAudioBackend {
       channel.status === "idle" ? channel.cueInSeconds : channel.pausedAt;
     let remainingTime = 0;
     const durationSeconds = channel.buffer ? channel.buffer.duration : 0;
+    const effectiveEnd = this.getEffectiveEnd(channel);
 
     if (channel.buffer) {
       if (channel.status === "playing" && this.ctx) {
         const raw = this.ctx.currentTime - channel.startedAt;
-        currentTime = channel.isLooping ? raw % durationSeconds : Math.min(raw, durationSeconds);
+        if (channel.isLooping) {
+          const span = effectiveEnd - channel.cueInSeconds;
+          currentTime =
+            span > 0.01 && raw >= channel.cueInSeconds
+              ? channel.cueInSeconds + ((raw - channel.cueInSeconds) % span)
+              : raw % (effectiveEnd || durationSeconds);
+        } else {
+          currentTime = Math.min(raw, effectiveEnd);
+        }
       }
-      remainingTime = Math.max(0, durationSeconds - currentTime);
+      remainingTime = Math.max(0, effectiveEnd - currentTime);
     }
 
     return {

@@ -214,6 +214,7 @@ describe("Dual-Backend AudioEngine & RustAudioBackend", () => {
         audioBase64: null,
         durationSeconds: 215.5,
         cueInSeconds: 2.0,
+        cueOutSeconds: 0,
         volume: 1.0,
         isMuted: false,
         isLooping: false,
@@ -240,5 +241,95 @@ describe("Dual-Backend AudioEngine & RustAudioBackend", () => {
     vi.stubGlobal("window", {});
     const engine = new AudioEngine();
     expect(engine.getBackendMode()).toBe("web-audio");
+  });
+
+  it("dispatches audio_set_cue_out and counts remainingTime down to Cue Out accurately", async () => {
+    // Arrange
+    const { transport, invokeMock, emitTrackEnded } = createMockTransport();
+    const backend = new RustAudioBackend(transport);
+    const engine = new AudioEngine(backend);
+
+    const states: DeckRuntimeState[] = [];
+    engine.subscribe(1, (s) => states.push(s));
+    await engine.loadAudioPath(1, "D:/Show/stinger.mp3", "stinger.mp3", 2.0, 22.0);
+
+    // Assert initial countdown uses [cueIn=2s -> cueOut=22s] => 20s remaining
+    const afterLoad = states[states.length - 1];
+    expect(afterLoad.currentTime).toBe(2.0);
+    expect(afterLoad.remainingTime).toBe(20.0);
+
+    // Act: shrink Cue Out live to 12.0s
+    engine.setCueOut(1, 12.0);
+    await Promise.resolve();
+
+    expect(invokeMock).toHaveBeenCalledWith("audio_set_cue_out", {
+      slotId: 1,
+      cueOutSeconds: 12.0
+    });
+    const afterUpdate = states[states.length - 1];
+    expect(afterUpdate.remainingTime).toBe(10.0);
+
+    const summary = engine.getDeckSummaries([
+      {
+        id: 1,
+        keymap: "1",
+        label: "Slot 1",
+        fileName: "stinger.mp3",
+        filePath: null,
+        fileUrl: null,
+        audioBase64: null,
+        durationSeconds: 215.5,
+        cueInSeconds: 2.0,
+        cueOutSeconds: 12.0,
+        volume: 1.0,
+        isMuted: false,
+        isLooping: false,
+        color: "amber",
+        isPinnedToMiniDeck: false
+      }
+    ])[0];
+    expect(summary.label).toBe("stinger");
+    expect(summary.remainingSeconds).toBe(10.0);
+
+    // Hard cut at Cue Out emits trackEnded for Playlist Auto-Next
+    const ended: number[] = [];
+    engine.subscribeTrackEnded((id) => ended.push(id));
+    emitTrackEnded({ slotId: 1 });
+    expect(ended).toEqual([1]);
+  });
+
+  it("notifies active subscriber on removeChannel and preserves subscription for future loads", async () => {
+    // Arrange
+    const { transport, invokeMock } = createMockTransport();
+    const backend = new RustAudioBackend(transport);
+    const engine = new AudioEngine(backend);
+
+    const states: DeckRuntimeState[] = [];
+    const unsubscribe = engine.subscribe(1, (s) => states.push(s));
+    await engine.loadAudioPath(1, "D:/Show/first.mp3", "first.mp3", 1.0, 20.0);
+    expect(states[states.length - 1].hasAudio).toBe(true);
+
+    // Act 1: Unload channel notifies mounted subscriber synchronously and dispatches command
+    engine.removeChannel(1);
+    await Promise.resolve();
+    expect(invokeMock).toHaveBeenCalledWith("audio_remove_channel", { slotId: 1 });
+    expect(states[states.length - 1]).toMatchObject({
+      id: 1,
+      hasAudio: false,
+      status: "idle",
+      durationSeconds: 0,
+      currentTime: 0,
+      remainingTime: 0
+    });
+
+    // Act 2: Reloading into the same slot still updates the existing subscriber
+    await engine.loadAudioPath(1, "D:/Show/second.mp3", "second.mp3", 0, 0);
+    expect(states[states.length - 1]).toMatchObject({
+      id: 1,
+      hasAudio: true,
+      durationSeconds: 215.5
+    });
+
+    unsubscribe();
   });
 });

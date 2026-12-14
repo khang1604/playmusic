@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -238,15 +238,17 @@ pub async fn audio_load_path(
     slot_id: u32,
     file_path: String,
     cue_in_seconds: Option<f64>,
+    cue_out_seconds: Option<f64>,
 ) -> Result<LoadedTrackInfo, String> {
     let cache_root = state.cache_root.clone();
     let sample_rate = state.atomics.sample_rate.load(Ordering::Acquire);
     let cue_in = cue_in_seconds.unwrap_or(0.0).max(0.0);
+    let cue_out = cue_out_seconds.unwrap_or(0.0).max(0.0);
     let source = PathBuf::from(file_path);
 
     let (cached_path, pre) = tauri::async_runtime::spawn_blocking(move || {
         let cached = cache_audio_from_path(&cache_root, &source)?;
-        let prebuffer = probe_and_prebuffer(&cached, cue_in, sample_rate)?;
+        let prebuffer = probe_and_prebuffer(&cached, cue_in, cue_out, sample_rate)?;
         Ok::<_, String>((cached, prebuffer))
     })
     .await
@@ -273,15 +275,17 @@ pub async fn audio_load_bytes(
     file_name: String,
     bytes: Vec<u8>,
     cue_in_seconds: Option<f64>,
+    cue_out_seconds: Option<f64>,
 ) -> Result<LoadedTrackInfo, String> {
     let cache_root = state.cache_root.clone();
     let sample_rate = state.atomics.sample_rate.load(Ordering::Acquire);
     let cue_in = cue_in_seconds.unwrap_or(0.0).max(0.0);
+    let cue_out = cue_out_seconds.unwrap_or(0.0).max(0.0);
 
     let (cached_path, pre) = tauri::async_runtime::spawn_blocking(move || {
         let cached = cache_audio_from_bytes(&cache_root, &file_name, &bytes)?;
         drop(bytes);
-        let prebuffer = probe_and_prebuffer(&cached, cue_in, sample_rate)?;
+        let prebuffer = probe_and_prebuffer(&cached, cue_in, cue_out, sample_rate)?;
         Ok::<_, String>((cached, prebuffer))
     })
     .await
@@ -360,16 +364,49 @@ pub async fn audio_set_cue_in(
     } else {
         0.0
     };
-    let path_opt = {
+    let (path_opt, cue_out) = {
         let mut guard = state.mixer.lock().unwrap_or_else(|e| e.into_inner());
         guard.set_cue_in(slot_id, safe_cue);
-        guard.cached_path_for_slot(slot_id)
+        let (_, out_sec) = guard.cue_points_for_slot(slot_id);
+        (guard.cached_path_for_slot(slot_id), out_sec)
     };
 
     if let Some(cached_path) = path_opt {
         let sr = state.atomics.sample_rate.load(Ordering::Acquire);
         if let Ok(Ok(pre)) = tauri::async_runtime::spawn_blocking(move || {
-            probe_and_prebuffer(&cached_path, safe_cue, sr)
+            probe_and_prebuffer(&cached_path, safe_cue, cue_out, sr)
+        })
+        .await
+        {
+            let mut guard = state.mixer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.update_prebuffer(slot_id, pre);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn audio_set_cue_out(
+    state: State<'_, AudioEngineState>,
+    slot_id: u32,
+    cue_out_seconds: f64,
+) -> Result<(), String> {
+    let safe_cue_out = if cue_out_seconds.is_finite() {
+        cue_out_seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let (path_opt, cue_in) = {
+        let mut guard = state.mixer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_cue_out(slot_id, safe_cue_out);
+        let (in_sec, _) = guard.cue_points_for_slot(slot_id);
+        (guard.cached_path_for_slot(slot_id), in_sec)
+    };
+
+    if let Some(cached_path) = path_opt {
+        let sr = state.atomics.sample_rate.load(Ordering::Acquire);
+        if let Ok(Ok(pre)) = tauri::async_runtime::spawn_blocking(move || {
+            probe_and_prebuffer(&cached_path, cue_in, safe_cue_out, sr)
         })
         .await
         {

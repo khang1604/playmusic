@@ -44,7 +44,8 @@ export interface IAudioBackend {
     slotId: number,
     filePath: string,
     fileName: string,
-    cueInSeconds?: number
+    cueInSeconds?: number,
+    cueOutSeconds?: number
   ): Promise<LoadedAudioMetadata>;
   play(slotId: number, fadeMs?: number, options?: PlayOptions): void;
   pause(slotId: number, fadeMs?: number): void;
@@ -62,6 +63,7 @@ export interface IAudioBackend {
   setVolume(slotId: number, volume: number): void;
   setLoop(slotId: number, isLooping: boolean): void;
   setCueIn(slotId: number, seconds: number): void;
+  setCueOut(slotId: number, seconds: number): void;
   setMasterVolume(volume: number): void;
   getMasterVolume(): number;
   setDuckRatio(ratio: number, fadeMs?: number): void;

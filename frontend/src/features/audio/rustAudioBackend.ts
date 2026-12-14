@@ -1,4 +1,5 @@
 import { logger } from "../../utils/logger";
+import { resolveSlotDisplayLabel } from "../../utils/slotLabel";
 import type {
   DeckRuntimeState,
   DeckSlotConfig,
@@ -52,11 +53,22 @@ interface SlotMirror {
   durationSeconds: number;
   hasAudio: boolean;
   cueInSeconds: number;
+  cueOutSeconds: number;
   volume: number;
   isMuted: boolean;
   isLooping: boolean;
   cachedPath: string | null;
   listeners: Set<(state: DeckRuntimeState) => void>;
+}
+
+function resolveEffectiveEnd(durationSeconds: number, cueInSeconds: number, cueOutSeconds: number): number {
+  const safeDur = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
+  const safeIn = Number.isFinite(cueInSeconds) && cueInSeconds > 0 ? cueInSeconds : 0;
+  const safeOut = Number.isFinite(cueOutSeconds) && cueOutSeconds > 0 ? cueOutSeconds : 0;
+  if (safeOut > safeIn + 0.01 && (safeDur <= 0 || safeOut < safeDur)) {
+    return safeOut;
+  }
+  return safeDur;
 }
 
 async function createDefaultTauriTransport(): Promise<TauriAudioTransport> {
@@ -152,6 +164,7 @@ export class RustAudioBackend implements IAudioBackend {
         durationSeconds: 0,
         hasAudio: false,
         cueInSeconds: 0,
+        cueOutSeconds: 0,
         volume: 1.0,
         isMuted: false,
         isLooping: false,
@@ -217,11 +230,16 @@ export class RustAudioBackend implements IAudioBackend {
     }
   }
 
+  private getMirrorEffectiveEnd(mirror: SlotMirror): number {
+    return resolveEffectiveEnd(mirror.durationSeconds, mirror.cueInSeconds, mirror.cueOutSeconds);
+  }
+
   private handleTrackEnded(slotId: number): void {
     const mirror = this.getOrCreateMirror(slotId);
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
     mirror.status = "idle";
     mirror.currentTime = mirror.cueInSeconds;
-    mirror.remainingTime = Math.max(0, mirror.durationSeconds - mirror.cueInSeconds);
+    mirror.remainingTime = Math.max(0, effectiveEnd - mirror.cueInSeconds);
     this.notifySlot(mirror);
     this.trackEndedListeners.forEach((fn) => fn(slotId));
   }
@@ -230,22 +248,28 @@ export class RustAudioBackend implements IAudioBackend {
     slotId: number,
     filePath: string,
     fileName: string,
-    cueInSeconds?: number
+    cueInSeconds?: number,
+    cueOutSeconds?: number
   ): Promise<LoadedAudioMetadata> {
     await this.ensureEventListeners();
     const mirror = this.getOrCreateMirror(slotId);
     const effectiveCue = cueInSeconds ?? mirror.cueInSeconds;
+    const effectiveCueOut = cueOutSeconds ?? mirror.cueOutSeconds;
     mirror.status = "loading";
     this.notifySlot(mirror);
 
     try {
       const transport = await this.transportPromise;
-      const info = await transport.invoke<RustLoadedTrackInfo>("audio_load_path", {
+      const payload: Record<string, unknown> = {
         slotId,
         filePath,
         cueInSeconds: effectiveCue
-      });
-      this.applyLoadedInfo(mirror, info, effectiveCue);
+      };
+      if (effectiveCueOut > 0) {
+        payload.cueOutSeconds = effectiveCueOut;
+      }
+      const info = await transport.invoke<RustLoadedTrackInfo>("audio_load_path", payload);
+      this.applyLoadedInfo(mirror, info, effectiveCue, effectiveCueOut);
       logger.info(`Rust engine loaded track for slot #${slotId}`, {
         name: fileName,
         duration: info.durationSeconds
@@ -285,13 +309,17 @@ export class RustAudioBackend implements IAudioBackend {
     try {
       const transport = await this.transportPromise;
       const bytes = Array.from(new Uint8Array(arrayBuffer));
-      const info = await transport.invoke<RustLoadedTrackInfo>("audio_load_bytes", {
+      const payload: Record<string, unknown> = {
         slotId,
         fileName,
         bytes,
         cueInSeconds: mirror.cueInSeconds
-      });
-      this.applyLoadedInfo(mirror, info, mirror.cueInSeconds);
+      };
+      if (mirror.cueOutSeconds > 0) {
+        payload.cueOutSeconds = mirror.cueOutSeconds;
+      }
+      const info = await transport.invoke<RustLoadedTrackInfo>("audio_load_bytes", payload);
+      this.applyLoadedInfo(mirror, info, mirror.cueInSeconds, mirror.cueOutSeconds);
       return {
         durationSeconds: info.durationSeconds,
         cachedPath: info.cachedPath,
@@ -308,7 +336,8 @@ export class RustAudioBackend implements IAudioBackend {
   private applyLoadedInfo(
     mirror: SlotMirror,
     info: RustLoadedTrackInfo,
-    cueInSeconds: number
+    cueInSeconds: number,
+    cueOutSeconds: number
   ): void {
     mirror.durationSeconds = info.durationSeconds;
     mirror.cachedPath = info.cachedPath;
@@ -318,8 +347,14 @@ export class RustAudioBackend implements IAudioBackend {
       info.durationSeconds > 0 && cueInSeconds >= info.durationSeconds
         ? 0
         : Math.max(0, cueInSeconds);
+    mirror.cueOutSeconds =
+      cueOutSeconds > mirror.cueInSeconds + 0.01 &&
+      (info.durationSeconds <= 0 || cueOutSeconds < info.durationSeconds)
+        ? cueOutSeconds
+        : 0;
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
     mirror.currentTime = mirror.cueInSeconds;
-    mirror.remainingTime = Math.max(0, info.durationSeconds - mirror.cueInSeconds);
+    mirror.remainingTime = Math.max(0, effectiveEnd - mirror.cueInSeconds);
     this.notifySlot(mirror);
   }
 
@@ -330,19 +365,21 @@ export class RustAudioBackend implements IAudioBackend {
     if (this.exclusiveMode && fadeMs === 0) {
       for (const [id, ch] of this.channels.entries()) {
         if (id !== slotId && ch.status === "playing") {
+          const otherEnd = this.getMirrorEffectiveEnd(ch);
           ch.status = "idle";
           ch.currentTime = ch.cueInSeconds;
-          ch.remainingTime = Math.max(0, ch.durationSeconds - ch.cueInSeconds);
+          ch.remainingTime = Math.max(0, otherEnd - ch.cueInSeconds);
           this.notifySlot(ch, false);
         }
       }
     }
 
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
     const startTime =
       mirror.status === "paused" ? mirror.currentTime : mirror.cueInSeconds;
     mirror.currentTime =
-      mirror.durationSeconds > 0 && startTime >= mirror.durationSeconds ? 0 : startTime;
-    mirror.remainingTime = Math.max(0, mirror.durationSeconds - mirror.currentTime);
+      effectiveEnd > 0 && startTime >= effectiveEnd ? mirror.cueInSeconds : startTime;
+    mirror.remainingTime = Math.max(0, effectiveEnd - mirror.currentTime);
     mirror.status = "playing";
     this.notifySlot(mirror);
 
@@ -365,9 +402,10 @@ export class RustAudioBackend implements IAudioBackend {
   public stop(slotId: number, fadeMs = 0): void {
     const mirror = this.getOrCreateMirror(slotId);
     if (fadeMs === 0 || mirror.status !== "playing") {
+      const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
       mirror.status = "idle";
       mirror.currentTime = mirror.cueInSeconds;
-      mirror.remainingTime = Math.max(0, mirror.durationSeconds - mirror.cueInSeconds);
+      mirror.remainingTime = Math.max(0, effectiveEnd - mirror.cueInSeconds);
       this.notifySlot(mirror);
     }
     this.fireCommand("audio_stop", { slotId, fadeMs: Math.max(0, Math.round(fadeMs)) });
@@ -377,9 +415,10 @@ export class RustAudioBackend implements IAudioBackend {
     const mirror = this.getOrCreateMirror(slotId);
     if (!mirror.hasAudio) return;
 
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
     mirror.status = "playing";
     mirror.currentTime = mirror.cueInSeconds;
-    mirror.remainingTime = Math.max(0, mirror.durationSeconds - mirror.cueInSeconds);
+    mirror.remainingTime = Math.max(0, effectiveEnd - mirror.cueInSeconds);
     this.notifySlot(mirror);
 
     this.fireCommand("audio_restart", {
@@ -394,9 +433,10 @@ export class RustAudioBackend implements IAudioBackend {
     const mirror = this.getOrCreateMirror(slotId);
     if (!mirror.hasAudio) return;
 
-    const clamped = Math.max(0, Math.min(targetTimeSeconds, mirror.durationSeconds));
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
+    const clamped = Math.max(0, Math.min(targetTimeSeconds, effectiveEnd));
     mirror.currentTime = clamped;
-    mirror.remainingTime = Math.max(0, mirror.durationSeconds - clamped);
+    mirror.remainingTime = Math.max(0, effectiveEnd - clamped);
     this.notifySlot(mirror);
     this.fireCommand("audio_seek", { slotId, targetSeconds: clamped });
   }
@@ -427,8 +467,25 @@ export class RustAudioBackend implements IAudioBackend {
   }
 
   public removeChannel(slotId: number): void {
-    this.channels.delete(slotId);
     this.fireCommand("audio_remove_channel", { slotId });
+    const mirror = this.channels.get(slotId);
+    if (mirror) {
+      mirror.hasAudio = false;
+      mirror.durationSeconds = 0;
+      mirror.status = "idle";
+      mirror.currentTime = 0;
+      mirror.remainingTime = 0;
+      mirror.cueInSeconds = 0;
+      mirror.cueOutSeconds = 0;
+      mirror.isLooping = false;
+      mirror.isMuted = false;
+      mirror.volume = 1.0;
+      mirror.cachedPath = null;
+      this.notifySlot(mirror, false);
+      if (mirror.listeners.size === 0) {
+        this.channels.delete(slotId);
+      }
+    }
     this.emitEngineChange();
   }
 
@@ -440,6 +497,7 @@ export class RustAudioBackend implements IAudioBackend {
       mirror.currentTime = 0;
       mirror.remainingTime = 0;
       mirror.cueInSeconds = 0;
+      mirror.cueOutSeconds = 0;
       mirror.isLooping = false;
       mirror.isMuted = false;
       mirror.volume = 1.0;
@@ -483,10 +541,21 @@ export class RustAudioBackend implements IAudioBackend {
     const safeSec = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
     mirror.cueInSeconds = safeSec;
     if (mirror.status === "idle") {
+      const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
       mirror.currentTime = safeSec;
-      mirror.remainingTime = Math.max(0, mirror.durationSeconds - safeSec);
+      mirror.remainingTime = Math.max(0, effectiveEnd - safeSec);
     }
     this.fireCommand("audio_set_cue_in", { slotId, cueInSeconds: safeSec });
+    this.notifySlot(mirror);
+  }
+
+  public setCueOut(slotId: number, seconds: number): void {
+    const mirror = this.getOrCreateMirror(slotId);
+    const safeSec = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+    mirror.cueOutSeconds = safeSec;
+    const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
+    mirror.remainingTime = Math.max(0, effectiveEnd - mirror.currentTime);
+    this.fireCommand("audio_set_cue_out", { slotId, cueOutSeconds: safeSec });
     this.notifySlot(mirror);
   }
 
@@ -525,15 +594,20 @@ export class RustAudioBackend implements IAudioBackend {
       if (mirror?.hasAudio) {
         remainingSeconds = Math.round(mirror.remainingTime * 100) / 100;
       } else if (durationSeconds > 0) {
+        const effectiveEnd = resolveEffectiveEnd(
+          durationSeconds,
+          slot.cueInSeconds,
+          slot.cueOutSeconds ?? 0
+        );
         remainingSeconds = Math.max(
           0,
-          Math.round((durationSeconds - slot.cueInSeconds) * 100) / 100
+          Math.round((effectiveEnd - slot.cueInSeconds) * 100) / 100
         );
       }
 
       return {
         id: slot.id,
-        label: slot.label,
+        label: resolveSlotDisplayLabel(slot),
         keymap: slot.keymap,
         color: slot.color,
         status: mirror ? mirror.status : "idle",
@@ -552,9 +626,10 @@ export class RustAudioBackend implements IAudioBackend {
     if (fadeMs === 0) {
       for (const mirror of this.channels.values()) {
         if (mirror.status === "playing") {
+          const effectiveEnd = this.getMirrorEffectiveEnd(mirror);
           mirror.status = "idle";
           mirror.currentTime = mirror.cueInSeconds;
-          mirror.remainingTime = Math.max(0, mirror.durationSeconds - mirror.cueInSeconds);
+          mirror.remainingTime = Math.max(0, effectiveEnd - mirror.cueInSeconds);
           this.notifySlot(mirror, false);
         }
       }

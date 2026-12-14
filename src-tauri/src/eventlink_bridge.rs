@@ -74,13 +74,21 @@ impl Default for EventLinkBridgeState {
 }
 
 fn sanitize_host(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("ws://")
-        .trim_start_matches("wss://")
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let host_part = trimmed.split('/').next().unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_EVENTLINK_HOST.to_string();
+    }
+
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        match scheme.to_ascii_lowercase().as_str() {
+            "ws" | "wss" | "http" | "https" => rest,
+            _ => return DEFAULT_EVENTLINK_HOST.to_string(),
+        }
+    } else {
+        trimmed
+    };
+
+    let host_part = without_scheme.split('/').next().unwrap_or_default();
     let without_port = host_part.split(':').next().unwrap_or_default().trim();
 
     if without_port.is_empty()

@@ -4,13 +4,14 @@ import {
   Volume2,
   VolumeX,
   Repeat,
-  Upload,
   Clock,
   Settings,
   ListPlus,
-  ListChecks
+  ListChecks,
+  GripVertical
 } from "lucide-react";
 import { audioEngine } from "../../features/audio/audioEngine";
+import { resolveSlotDisplayLabel } from "../../utils/slotLabel";
 import { EditSlotModal } from "../modals/EditSlotModal";
 import type { DeckSlotConfig, DeckRuntimeState, StageColor } from "../../types";
 
@@ -85,9 +86,13 @@ interface DeckCardProps {
   onTriggerPlay?: (slotId: number) => void;
   onTriggerStop?: (slotId: number) => void;
   onUpdateConfig: (updated: Partial<DeckSlotConfig>) => void;
-  onBatchDropFiles: (startSlotId: number, files: File[]) => void;
+  onLoadFiles: (startSlotId: number, files: File[]) => void;
   onTriggerNativePickFiles?: (startSlotId: number) => Promise<boolean>;
+  onUnloadAudio?: (slotId: number) => void;
   onDeleteSlot?: (slotId: number) => void;
+  isDragging?: boolean;
+  isDragOver?: boolean;
+  onCardPointerDown?: (slotId: number, e: React.PointerEvent<HTMLDivElement>) => void;
 }
 
 export const DeckCard: React.FC<DeckCardProps> = ({
@@ -99,9 +104,13 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   onTriggerPlay,
   onTriggerStop,
   onUpdateConfig,
-  onBatchDropFiles,
+  onLoadFiles,
   onTriggerNativePickFiles,
-  onDeleteSlot
+  onUnloadAudio,
+  onDeleteSlot,
+  isDragging = false,
+  isDragOver = false,
+  onCardPointerDown
 }) => {
   const [runtime, setRuntime] = useState<DeckRuntimeState>({
     id: config.id,
@@ -114,7 +123,6 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   });
 
   const [isEditOpen, setIsEditOpen] = useState(false);
-  const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const volumeSliderRef = useRef<HTMLInputElement>(null);
   const seekBarRef = useRef<HTMLDivElement>(null);
@@ -129,6 +137,15 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   onUpdateConfigRef.current = onUpdateConfig;
   const runtimeRef = useRef(runtime);
   runtimeRef.current = runtime;
+  const cueOutSeconds = config.cueOutSeconds ?? 0;
+  const rawDuration = runtime.durationSeconds || config.durationSeconds || 0;
+  const effectiveEnd =
+    cueOutSeconds > config.cueInSeconds + 0.01 &&
+    (rawDuration <= 0 || cueOutSeconds < rawDuration)
+      ? cueOutSeconds
+      : rawDuration;
+  const effectiveEndRef = useRef(effectiveEnd);
+  effectiveEndRef.current = effectiveEnd;
 
   // Non-passive wheel event on Volume Slider (blocks page scroll 100%, 5% step, 1% with Shift)
   useEffect(() => {
@@ -166,12 +183,13 @@ export const DeckCard: React.FC<DeckCardProps> = ({
       e.stopPropagation();
       const step = e.shiftKey ? 5 : 2;
       const delta = e.deltaY < 0 ? step : -step;
+      const maxSeek =
+        effectiveEndRef.current > 0
+          ? effectiveEndRef.current
+          : runtimeRef.current.durationSeconds;
       const nextTime = Math.max(
         0,
-        Math.min(
-          runtimeRef.current.durationSeconds,
-          runtimeRef.current.currentTime + delta
-        )
+        Math.min(maxSeek, runtimeRef.current.currentTime + delta)
       );
       audioEngine.seek(slotIdRef.current, nextTime);
     };
@@ -219,7 +237,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
       const files = Array.from(e.target.files);
-      onBatchDropFiles(config.id, files);
+      onLoadFiles(config.id, files);
       e.target.value = "";
     }
   };
@@ -260,7 +278,8 @@ export const DeckCard: React.FC<DeckCardProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
     const percentage = Math.max(0, Math.min(1, clickX / rect.width));
-    const targetSeconds = percentage * runtime.durationSeconds;
+    const maxSeek = effectiveEnd > 0 ? effectiveEnd : runtime.durationSeconds;
+    const targetSeconds = Math.min(maxSeek, percentage * runtime.durationSeconds);
     audioEngine.seek(config.id, targetSeconds);
   };
 
@@ -270,7 +289,10 @@ export const DeckCard: React.FC<DeckCardProps> = ({
     return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   };
 
+  const displayLabel = resolveSlotDisplayLabel(config);
   const isPlaying = runtime.status === "playing";
+  const hasActiveCueOut =
+    rawDuration > 0 && cueOutSeconds > config.cueInSeconds + 0.01 && cueOutSeconds < rawDuration;
   const progressPercent =
     runtime.hasAudio && runtime.durationSeconds > 0
       ? Math.min(100, (runtime.currentTime / runtime.durationSeconds) * 100)
@@ -279,34 +301,16 @@ export const DeckCard: React.FC<DeckCardProps> = ({
   return (
     <>
       <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          e.dataTransfer.dropEffect = "copy";
-          setIsDragOver(true);
-        }}
-        onDragLeave={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setIsDragOver(false);
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setIsDragOver(false);
-          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            const files = Array.from(e.dataTransfer.files);
-            onBatchDropFiles(config.id, files);
-          }
-        }}
-        className={`group relative flex flex-col justify-between p-2.5 rounded-xl border transition-colors duration-100 select-none overflow-hidden ${
+        data-slot-id={config.id}
+        onPointerDown={(e) => onCardPointerDown?.(config.id, e)}
+        className={`group relative flex flex-col justify-between p-2.5 rounded-xl border transition-all duration-100 select-none overflow-hidden ${
           colorStyle.border
         } ${colorStyle.bg} ${
-          isDragOver
-            ? "ring-2 ring-emerald-500 scale-[1.01] bg-emerald-950/30"
-            : ""
-        } ${
-          isPlaying
+          isDragging
+            ? "opacity-40 scale-[0.98] ring-2 ring-blue-500/70 border-dashed"
+            : isDragOver
+            ? "ring-2 ring-cyan-400 scale-[1.01] bg-cyan-950/30 border-cyan-400/80 shadow-lg shadow-cyan-950/50"
+            : isPlaying
             ? "ring-2 ring-emerald-500 shadow-lg shadow-emerald-950/50 bg-slate-900/90"
             : "hover:bg-slate-900/80"
         }`}
@@ -319,16 +323,23 @@ export const DeckCard: React.FC<DeckCardProps> = ({
           />
         )}
 
-        {/* Top Header Row: Slot ID Badge on Left, Playlist, Loop & Settings on Right */}
-        <div className="relative z-10 flex items-center justify-between gap-1.5 mb-1.5">
-          {/* Slot ID Badge & Playlist Queue Order */}
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`px-2.5 py-1 rounded-md text-xs font-black font-mono tracking-wider uppercase shadow-sm flex items-center ${colorStyle.badge}`}
-              title={`Slot #${config.id}`}
+        {/* Top Header Row: Drag Handle, Optional Color Dot & Playlist Order on Left, Controls on Right */}
+        <div className="relative z-10 flex items-center justify-between gap-1.5 mb-1">
+          <div className="flex items-center gap-1.5 min-h-[20px]">
+            <div
+              data-card-drag-handle="true"
+              title="Kéo thả để đổi vị trí thẻ"
+              aria-label={`Kéo thả sắp xếp thẻ phím ${config.keymap}`}
+              className="p-1 -ml-1 rounded text-slate-600 group-hover:text-slate-400 hover:!text-slate-200 hover:bg-slate-800/80 cursor-grab active:cursor-grabbing touch-none transition-colors"
             >
-              <span>#{config.id}</span>
-            </span>
+              <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+            </div>
+            {config.color !== "slate" && (
+              <span
+                className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${colorStyle.badge}`}
+                aria-hidden="true"
+              />
+            )}
             {playlistOrder !== null && (
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-extrabold tracking-tight border ${
@@ -352,8 +363,8 @@ export const DeckCard: React.FC<DeckCardProps> = ({
                 disabled={!config.fileName && playlistOrder === null}
                 aria-label={
                   playlistOrder !== null
-                    ? `Gỡ ô #${config.id} khỏi Playlist`
-                    : `Thêm ô #${config.id} vào Playlist`
+                    ? `Gỡ phím ${config.keymap} khỏi Playlist`
+                    : `Thêm phím ${config.keymap} vào Playlist`
                 }
                 title={
                   !config.fileName && playlistOrder === null
@@ -378,8 +389,9 @@ export const DeckCard: React.FC<DeckCardProps> = ({
 
             {/* Loop Toggle Button */}
             <button
+              type="button"
               onClick={toggleLoop}
-              title={config.isLooping ? "Chế độ lặp vô tận (Looping)" : "Phát một lần (One-shot)"}
+              title={config.isLooping ? "Chế độ lặp (Looping)" : "Phát một lần (One-shot)"}
               className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
                 config.isLooping
                   ? "bg-cyan-950 text-cyan-300 ring-1 ring-cyan-500"
@@ -391,8 +403,10 @@ export const DeckCard: React.FC<DeckCardProps> = ({
 
             {/* Edit Slot Settings */}
             <button
+              type="button"
               onClick={() => setIsEditOpen(true)}
-              title="Cài đặt & Xóa ô"
+              aria-label={`Cài đặt ô phím ${config.keymap}`}
+              title="Cài đặt tên, Cue In/Out, Gỡ bài nhạc & Xóa ô"
               className="p-2 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer flex items-center justify-center"
             >
               <Settings className="w-4 h-4" />
@@ -403,7 +417,7 @@ export const DeckCard: React.FC<DeckCardProps> = ({
         {/* Dedicated Track Title Row: 100% full width, 2-line clamp, bold and high-contrast */}
         <div
           onClick={() => setIsEditOpen(true)}
-          title={`${config.label} (Click để đổi tên & cài đặt)`}
+          title={displayLabel ? `${displayLabel} (Click để đổi tên & cài đặt)` : "Click để cài đặt hoặc bấm vào số phím để nạp nhạc"}
           className="relative z-10 w-full min-h-[2.5rem] flex items-center px-1 py-0.5 rounded cursor-pointer group/title hover:bg-slate-800/40 transition-colors mb-1"
         >
           <span
@@ -413,13 +427,13 @@ export const DeckCard: React.FC<DeckCardProps> = ({
                 : "text-slate-500 font-medium italic group-hover/title:text-slate-400"
             }`}
           >
-            {config.label || (config.fileName ? config.fileName.replace(/\.[^/.]+$/, "") : "Trống (Click để nạp nhạc)")}
+            {displayLabel || "Trống"}
           </span>
         </div>
 
-        {/* Middle Row: Progress Meter, Numerical Cue-in Point & Interactive Seek Scrubber Bar */}
+        {/* Middle Row: Progress Timer, Compact Read-Only Cue Badge & Interactive Seek Bar */}
         <div className="relative z-10 bg-slate-950/70 p-2 rounded-lg border border-slate-800/80 my-1 font-mono">
-          <div className="flex items-center justify-between text-[11px] mb-1.5">
+          <div className="flex items-center justify-between text-[11px] mb-1.5 gap-1">
             <div className="flex items-center gap-1.5">
               <Clock className="w-3 h-3 text-slate-500" />
               <span className={isPlaying ? "text-emerald-400 font-bold" : "text-slate-300"}>
@@ -430,30 +444,12 @@ export const DeckCard: React.FC<DeckCardProps> = ({
                 -{formatTime(runtime.remainingTime)}
               </span>
             </div>
-
-            <div
-              className="flex items-center gap-1 text-[10px] text-slate-400"
-              title="Điểm bắt đầu phát (giây) - Bấm phím sẽ phát ngay từ giây này"
-            >
-              <span>Cue:</span>
-              <input
-                type="number"
-                min="0"
-                step="0.5"
-                value={config.cueInSeconds || 0}
-                onChange={(e) => {
-                  const val = Math.max(0, parseFloat(e.target.value) || 0);
-                  onUpdateConfig({ cueInSeconds: val });
-                }}
-                className="w-11 px-1 py-0.5 bg-slate-900 border border-slate-700 rounded text-blue-400 font-bold font-mono text-center focus:border-blue-500 focus:outline-none text-[10px]"
-              />
-              <span>s</span>
-            </div>
           </div>
 
           {/* Interactive Seek Bar (Tua nhạc bằng chuột và con lăn wheel) */}
           <div
             ref={seekBarRef}
+            data-no-card-drag="true"
             onClick={handleSeek}
             title={
               runtime.hasAudio
@@ -476,34 +472,51 @@ export const DeckCard: React.FC<DeckCardProps> = ({
               style={{ width: `${progressPercent}%` }}
             />
 
-            {/* Cue Point Marker */}
-            {runtime.hasAudio && runtime.durationSeconds > 0 && config.cueInSeconds > 0 && (
+            {/* Cue In Marker */}
+            {runtime.hasAudio && rawDuration > 0 && config.cueInSeconds > 0 && (
               <div
-                className="absolute top-0 bottom-0 w-1 bg-amber-400 shadow-sm"
+                className="absolute top-0 bottom-0 w-1 bg-blue-400 shadow-sm"
                 style={{
-                  left: `${Math.min(
-                    100,
-                    (config.cueInSeconds / runtime.durationSeconds) * 100
-                  )}%`
+                  left: `${Math.min(100, (config.cueInSeconds / rawDuration) * 100)}%`
                 }}
-                title={`Cue Point: ${config.cueInSeconds}s`}
+                title={`Cue In: ${config.cueInSeconds}s`}
               />
+            )}
+
+            {/* Cue Out Shaded Cut Region + Marker */}
+            {hasActiveCueOut && (
+              <>
+                <div
+                  className="absolute top-0 bottom-0 right-0 bg-slate-950/75 pointer-events-none"
+                  style={{
+                    left: `${Math.min(100, (cueOutSeconds / rawDuration) * 100)}%`
+                  }}
+                />
+                <div
+                  className="absolute top-0 bottom-0 w-1 bg-amber-400 shadow-sm"
+                  style={{
+                    left: `${Math.min(100, (cueOutSeconds / rawDuration) * 100)}%`
+                  }}
+                  title={`Cue Out: ${cueOutSeconds}s`}
+                />
+              </>
             )}
           </div>
         </div>
 
-        {/* Bottom Row: Play/Pause, Stop, Upload on Left; Mute & Mini Volume on Right */}
+        {/* Bottom Row: Key Trigger (click to load when empty / play-pause when loaded), Stop; Mute & Mini Volume */}
         <div className="relative z-10 flex items-center justify-between gap-1.5 mt-1.5">
           {/* Left Playback Control Group */}
           <div className="flex items-center gap-1.5">
-            {/* Main Play/Pause Trigger Pad - Original Height (py-2), Controlled Medium Width */}
+            {/* Main Play/Pause Trigger Pad — clicking when empty opens file picker */}
             <button
+              type="button"
               onClick={() =>
                 !runtime.hasAudio ? void openFileChooser() : togglePlay()
               }
               title={
                 !runtime.hasAudio
-                  ? `Key: [${config.keymap}] - Click để nạp nhạc`
+                  ? `Phím [${config.keymap}] - Click để chọn file nhạc`
                   : isPlaying
                   ? `Key: [${config.keymap}] - Click để tạm dừng`
                   : `Key: [${config.keymap}] - Click để phát nhạc`
@@ -526,8 +539,9 @@ export const DeckCard: React.FC<DeckCardProps> = ({
               )}
             </button>
 
-            {/* Stop Button - Original Height */}
+            {/* Stop Button */}
             <button
+              type="button"
               onClick={handleStop}
               disabled={!runtime.hasAudio || runtime.status === "idle"}
               title="Dừng bài"
@@ -535,17 +549,6 @@ export const DeckCard: React.FC<DeckCardProps> = ({
             >
               <Square className="w-4 h-4" />
             </button>
-
-            {/* Upload Button */}
-            {!runtime.hasAudio && (
-              <button
-                onClick={() => void openFileChooser()}
-                title="Chọn file âm thanh"
-                className="p-2 rounded-lg bg-blue-950 hover:bg-blue-900 text-blue-300 border border-blue-800/80 transition-colors cursor-pointer flex items-center justify-center flex-shrink-0"
-              >
-                <Upload className="w-4 h-4" />
-              </button>
-            )}
           </div>
 
           {/* Right Volume & Mute Control Group: Extended 40% Volume Fader */}
@@ -596,9 +599,11 @@ export const DeckCard: React.FC<DeckCardProps> = ({
       {/* Edit Slot Settings Modal */}
       <EditSlotModal
         slot={config}
+        durationSeconds={rawDuration}
         isOpen={isEditOpen}
         onClose={() => setIsEditOpen(false)}
         onSave={onUpdateConfig}
+        onUnloadAudio={onUnloadAudio}
         onDelete={onDeleteSlot}
       />
     </>

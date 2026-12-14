@@ -7,7 +7,9 @@ use ringbuf::traits::{Consumer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use serde::Serialize;
 
-use super::decoder::{spawn_stream_decoder, PrebufferedTrack, STREAM_RING_SECONDS};
+use super::decoder::{
+    resolve_effective_end, spawn_stream_decoder, PrebufferedTrack, STREAM_RING_SECONDS,
+};
 
 const FADE_SILENCE_THRESHOLD: f32 = 0.0005;
 const VU_GAIN_MULTIPLIER: f32 = 2.4;
@@ -74,6 +76,7 @@ pub struct LoadedSlotTrack {
     pub duration_seconds: f64,
     pub prebuffer_pcm: Arc<Vec<f32>>,
     pub prebuffer_cue_in: f64,
+    pub prebuffer_cue_out: f64,
     pub prebuffer_end_seconds: f64,
     pub prebuffer_reached_eof: bool,
 }
@@ -91,7 +94,13 @@ impl ActivePlayback {
         self.cancel.store(true, Ordering::Release);
     }
 
-    fn next_stereo_frame(&mut self, slot_is_looping: bool, cue_is_zero: bool) -> Option<(f32, f32)> {
+    fn reset_prebuffer_cursor(&mut self) {
+        if let Some((_, idx)) = self.prebuffer.as_mut() {
+            *idx = 0;
+        }
+    }
+
+    fn next_stereo_frame(&mut self, slot_is_looping: bool) -> Option<(f32, f32)> {
         if let Some((pcm, idx)) = self.prebuffer.as_mut() {
             if *idx + 1 < pcm.len() {
                 let l = pcm[*idx];
@@ -99,7 +108,7 @@ impl ActivePlayback {
                 *idx += 2;
                 return Some((l, r));
             }
-            if self.consumer.is_none() && slot_is_looping && cue_is_zero && pcm.len() >= 2 {
+            if self.consumer.is_none() && slot_is_looping && pcm.len() >= 2 {
                 *idx = 2;
                 return Some((pcm[0], pcm[1]));
             }
@@ -134,6 +143,7 @@ struct SlotChannel {
     status: PlaybackStatus,
     position_frames: u64,
     cue_in_seconds: f64,
+    cue_out_seconds: f64,
     volume: f32,
     is_muted: bool,
     is_looping: bool,
@@ -151,6 +161,7 @@ impl SlotChannel {
             status: PlaybackStatus::Idle,
             position_frames: 0,
             cue_in_seconds: 0.0,
+            cue_out_seconds: 0.0,
             volume: 1.0,
             is_muted: false,
             is_looping: false,
@@ -171,22 +182,44 @@ impl SlotChannel {
         (self.cue_in_seconds.max(0.0) * sample_rate as f64).round() as u64
     }
 
-    fn duration_frames(&self, sample_rate: u32) -> u64 {
-        self.track
+    fn has_active_cue_out(&self) -> bool {
+        let dur = self
+            .track
             .as_ref()
-            .map(|t| (t.duration_seconds.max(0.0) * sample_rate as f64).round() as u64)
-            .unwrap_or(0)
+            .map(|t| t.duration_seconds)
+            .unwrap_or(0.0);
+        self.cue_out_seconds > self.cue_in_seconds + 0.01
+            && (dur <= 0.0 || self.cue_out_seconds < dur)
+    }
+
+    fn effective_end_seconds(&self) -> f64 {
+        let dur = self
+            .track
+            .as_ref()
+            .map(|t| t.duration_seconds)
+            .unwrap_or(0.0);
+        resolve_effective_end(dur, self.cue_in_seconds, self.cue_out_seconds)
+    }
+
+    fn effective_end_frames(&self, sample_rate: u32) -> u64 {
+        (self.effective_end_seconds().max(0.0) * sample_rate as f64).round() as u64
     }
 
     fn to_tick_state(&self, sample_rate: u32) -> SlotTickState {
         let duration_seconds = self.track.as_ref().map(|t| t.duration_seconds).unwrap_or(0.0);
+        let effective_end = self.effective_end_seconds();
         let raw_time = self.position_frames as f64 / sample_rate.max(1) as f64;
-        let current_time = if duration_seconds > 0.0 {
-            raw_time.clamp(0.0, duration_seconds)
+        let upper_bound = if effective_end > 0.0 {
+            effective_end
+        } else {
+            duration_seconds
+        };
+        let current_time = if upper_bound > 0.0 {
+            raw_time.clamp(0.0, upper_bound)
         } else {
             raw_time.max(0.0)
         };
-        let remaining_time = (duration_seconds - current_time).max(0.0);
+        let remaining_time = (effective_end - current_time).max(0.0);
 
         SlotTickState {
             id: self.id,
@@ -259,6 +292,7 @@ impl MixerCore {
         ch.clear_active_stream();
         ch.status = PlaybackStatus::Idle;
         ch.cue_in_seconds = pre.cue_in_seconds;
+        ch.cue_out_seconds = pre.cue_out_seconds;
         ch.position_frames = ch.cue_frames(sr);
         ch.fade_gain = 1.0;
         ch.fade_step = 0.0;
@@ -268,6 +302,7 @@ impl MixerCore {
             duration_seconds: pre.duration_seconds,
             prebuffer_pcm: pre.prebuffer_pcm,
             prebuffer_cue_in: pre.cue_in_seconds,
+            prebuffer_cue_out: pre.cue_out_seconds,
             prebuffer_end_seconds: pre.prebuffer_end_seconds,
             prebuffer_reached_eof: pre.reached_eof,
         });
@@ -280,6 +315,7 @@ impl MixerCore {
             if let Some(track) = ch.track.as_mut() {
                 track.prebuffer_pcm = pre.prebuffer_pcm;
                 track.prebuffer_cue_in = pre.cue_in_seconds;
+                track.prebuffer_cue_out = pre.cue_out_seconds;
                 track.prebuffer_end_seconds = pre.prebuffer_end_seconds;
                 track.prebuffer_reached_eof = pre.reached_eof;
             }
@@ -287,6 +323,13 @@ impl MixerCore {
                 ch.position_frames = ch.cue_frames(sr);
             }
         }
+    }
+
+    pub fn cue_points_for_slot(&self, slot_id: u32) -> (f64, f64) {
+        self.channels
+            .get(&slot_id)
+            .map(|c| (c.cue_in_seconds, c.cue_out_seconds))
+            .unwrap_or((0.0, 0.0))
     }
 
     pub fn cached_path_for_slot(&self, slot_id: u32) -> Option<PathBuf> {
@@ -299,6 +342,8 @@ impl MixerCore {
         slot_id: u32,
         track: &LoadedSlotTrack,
         start_seconds: f64,
+        cue_in_seconds: f64,
+        cue_out_seconds: f64,
         is_looping: bool,
         sample_rate: u32,
     ) -> ActivePlayback {
@@ -306,22 +351,28 @@ impl MixerCore {
         let eof = Arc::new(AtomicBool::new(false));
         let loop_flag = Arc::new(AtomicBool::new(is_looping));
 
+        let normalized_cue_out = if cue_out_seconds.is_finite()
+            && cue_out_seconds > cue_in_seconds + 0.01
+            && (track.duration_seconds <= 0.0 || cue_out_seconds < track.duration_seconds)
+        {
+            cue_out_seconds
+        } else {
+            0.0
+        };
+
         let use_prebuffer = (start_seconds - track.prebuffer_cue_in).abs() < 0.02
+            && (normalized_cue_out - track.prebuffer_cue_out).abs() < 0.02
             && !track.prebuffer_pcm.is_empty();
 
         let needs_streamer = if use_prebuffer {
-            !track.prebuffer_reached_eof || (is_looping && track.prebuffer_cue_in > 0.01)
+            !track.prebuffer_reached_eof
         } else {
             true
         };
 
         let consumer = if needs_streamer {
             let stream_start = if use_prebuffer {
-                if track.prebuffer_reached_eof {
-                    0.0
-                } else {
-                    track.prebuffer_end_seconds
-                }
+                track.prebuffer_end_seconds
             } else {
                 start_seconds
             };
@@ -333,6 +384,8 @@ impl MixerCore {
                 slot_id,
                 track.cached_path.clone(),
                 stream_start,
+                cue_in_seconds,
+                normalized_cue_out,
                 Arc::clone(&loop_flag),
                 sample_rate,
                 Arc::clone(&cancel),
@@ -397,21 +450,31 @@ impl MixerCore {
             return;
         };
 
+        let effective_end = ch.effective_end_seconds();
         let mut start_seconds = if ch.status == PlaybackStatus::Paused {
             ch.position_frames as f64 / sr as f64
         } else {
             ch.cue_in_seconds
         };
-        if track.duration_seconds > 0.0 && start_seconds >= track.duration_seconds {
-            start_seconds = 0.0;
+        if effective_end > 0.0 && start_seconds >= effective_end {
+            start_seconds = if ch.cue_in_seconds < effective_end {
+                ch.cue_in_seconds
+            } else {
+                0.0
+            };
         }
 
+        let cue_in = ch.cue_in_seconds;
+        let cue_out = ch.cue_out_seconds;
+        let is_looping = ch.is_looping;
         ch.clear_active_stream();
         ch.active = Some(Self::build_active_playback(
             slot_id,
             &track,
             start_seconds,
-            ch.is_looping,
+            cue_in,
+            cue_out,
+            is_looping,
             sr,
         ));
         ch.position_frames = (start_seconds * sr as f64).round() as u64;
@@ -477,16 +540,22 @@ impl MixerCore {
         let Some(track) = ch.track.clone() else {
             return;
         };
-        let clamped = target_seconds.clamp(0.0, track.duration_seconds.max(0.0));
+        let max_seek = ch.effective_end_seconds().max(0.0);
+        let clamped = target_seconds.clamp(0.0, max_seek);
         ch.position_frames = (clamped * sr as f64).round() as u64;
 
         if ch.status == PlaybackStatus::Playing {
+            let cue_in = ch.cue_in_seconds;
+            let cue_out = ch.cue_out_seconds;
+            let is_looping = ch.is_looping;
             ch.clear_active_stream();
             ch.active = Some(Self::build_active_playback(
                 slot_id,
                 &track,
                 clamped,
-                ch.is_looping,
+                cue_in,
+                cue_out,
+                is_looping,
                 sr,
             ));
             ch.fade_gain = 1.0;
@@ -527,6 +596,37 @@ impl MixerCore {
         };
         if ch.status == PlaybackStatus::Idle {
             ch.position_frames = ch.cue_frames(sr);
+        }
+    }
+
+    pub fn set_cue_out(&mut self, slot_id: u32, cue_out_seconds: f64) {
+        let sr = self.sample_rate;
+        let ch = self.get_or_create_channel(slot_id);
+        ch.cue_out_seconds = if cue_out_seconds.is_finite() {
+            cue_out_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        if ch.status == PlaybackStatus::Playing {
+            if let Some(track) = ch.track.clone() {
+                let effective_end = ch.effective_end_seconds();
+                let cur_secs = ch.position_frames as f64 / sr.max(1) as f64;
+                if effective_end <= 0.0 || cur_secs < effective_end {
+                    let cue_in = ch.cue_in_seconds;
+                    let cue_out = ch.cue_out_seconds;
+                    let is_looping = ch.is_looping;
+                    ch.clear_active_stream();
+                    ch.active = Some(Self::build_active_playback(
+                        slot_id,
+                        &track,
+                        cur_secs,
+                        cue_in,
+                        cue_out,
+                        is_looping,
+                        sr,
+                    ));
+                }
+            }
         }
     }
 
@@ -630,24 +730,51 @@ impl MixerCore {
             if ch.status != PlaybackStatus::Playing {
                 continue;
             }
-            let dur_frames = ch.duration_frames(sr);
-            let cue_is_zero = ch.cue_in_seconds <= 0.01;
+            let cue_frames = ch.cue_frames(sr);
+            let end_frames = ch.effective_end_frames(sr);
+            let loop_span = end_frames.saturating_sub(cue_frames);
+            let hard_cut_active = ch.has_active_cue_out();
             let base_gain = if ch.is_muted { 0.0 } else { ch.volume };
 
             for frame_idx in 0..frames {
+                if hard_cut_active && end_frames > cue_frames && ch.position_frames >= end_frames {
+                    if ch.is_looping && loop_span > 0 {
+                        ch.position_frames = cue_frames;
+                        if let Some(active) = ch.active.as_mut() {
+                            active.reset_prebuffer_cursor();
+                        }
+                    } else {
+                        ch.clear_active_stream();
+                        ch.status = PlaybackStatus::Idle;
+                        ch.position_frames = cue_frames;
+                        ch.fade_gain = 1.0;
+                        ch.fade_step = 0.0;
+                        let was_fading_out = ch.fade_action != FadeAction::None;
+                        ch.fade_action = FadeAction::None;
+                        if !was_fading_out {
+                            self.pending_ended_slots.push(ch.id);
+                        }
+                        any_changed = true;
+                        break;
+                    }
+                }
+
                 let sample_pair = match ch.active.as_mut() {
-                    Some(active) => active.next_stereo_frame(ch.is_looping, cue_is_zero),
+                    Some(active) => active.next_stereo_frame(ch.is_looping),
                     None => None,
                 };
 
                 let Some((l, r)) = sample_pair else {
                     ch.clear_active_stream();
                     ch.status = PlaybackStatus::Idle;
-                    ch.position_frames = ch.cue_frames(sr);
+                    ch.position_frames = cue_frames;
                     ch.fade_gain = 1.0;
                     ch.fade_step = 0.0;
+                    let was_fading_out = ch.fade_action != FadeAction::None;
                     ch.fade_action = FadeAction::None;
-                    self.pending_ended_slots.push(ch.id);
+                    if !was_fading_out {
+                        self.pending_ended_slots.push(ch.id);
+                    }
                     any_changed = true;
                     break;
                 };
@@ -657,8 +784,9 @@ impl MixerCore {
                 out_stereo[frame_idx * 2 + 1] += r * gain;
 
                 ch.position_frames = ch.position_frames.saturating_add(1);
-                if ch.is_looping && dur_frames > 0 {
-                    ch.position_frames %= dur_frames;
+                if ch.is_looping && loop_span > 0 && ch.position_frames >= end_frames {
+                    ch.position_frames =
+                        cue_frames + ((ch.position_frames - cue_frames) % loop_span);
                 }
 
                 if ch.fade_action != FadeAction::None {
@@ -673,7 +801,7 @@ impl MixerCore {
                             FadeAction::Pause => ch.status = PlaybackStatus::Paused,
                             FadeAction::Stop => {
                                 ch.status = PlaybackStatus::Idle;
-                                ch.position_frames = ch.cue_frames(sr);
+                                ch.position_frames = cue_frames;
                             }
                             FadeAction::None => {}
                         }
@@ -720,6 +848,7 @@ mod tests {
         PrebufferedTrack {
             duration_seconds: frames as f64 / 48_000.0,
             cue_in_seconds: 0.0,
+            cue_out_seconds: 0.0,
             prebuffer_pcm: Arc::new(pcm),
             prebuffer_end_seconds: frames as f64 / 48_000.0,
             reached_eof: true,
@@ -762,5 +891,35 @@ mod tests {
 
         mixer.panic_mute_all(0);
         assert_eq!(atomics.active_playing_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn enforces_hard_cut_cue_out_and_loops_between_cue_in_and_cue_out() {
+        let atomics = Arc::new(MixerAtomics::new(48_000));
+        let mut mixer = MixerCore::new(48_000, Arc::clone(&atomics));
+        let mut pre = fake_prebuffer(4_800, 0.5); // 0.10s at 48 kHz
+        pre.cue_in_seconds = 0.02; // frame 960
+        pre.cue_out_seconds = 0.05; // frame 2400 -> 1440 active frames (0.03s)
+        mixer.set_loaded_track(1, PathBuf::from("cut.wav"), pre);
+
+        mixer.play(1, 0);
+        let mut block = vec![0.0f32; 4_000]; // 2000 stereo frames (> 1440 active frames)
+        mixer.render_stereo_block(&mut block);
+
+        // Plays active frames 0..1439 (0.5) then hard cuts cleanly at frame 1440 with track-ended emitted
+        assert!((block[0] - 0.5).abs() < 1e-5);
+        assert!((block[1_439 * 2] - 0.5).abs() < 1e-5);
+        assert!(block[1_440 * 2].abs() < 1e-6);
+        assert_eq!(mixer.take_ended_slots(), vec![1]);
+        assert_eq!(atomics.active_playing_count.load(Ordering::Acquire), 0);
+
+        // Verify loop wraps strictly back to cue_in_seconds continuously without gap
+        mixer.set_loop(1, true);
+        mixer.play(1, 0);
+        mixer.render_stereo_block(&mut block);
+        assert!((block[1_440 * 2] - 0.5).abs() < 1e-5);
+        assert!((block[1_999 * 2] - 0.5).abs() < 1e-5);
+        assert!(mixer.take_ended_slots().is_empty());
+        assert_eq!(atomics.active_playing_count.load(Ordering::Acquire), 1);
     }
 }

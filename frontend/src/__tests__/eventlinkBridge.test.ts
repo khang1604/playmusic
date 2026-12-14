@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { MAX_PAYLOAD_BYTES } from "@event-suite/protocol";
-import { EventPresetSchema, type DeckSlotConfig } from "../types";
+import { EventPresetSchema, type DeckRuntimeState, type DeckSlotConfig } from "../types";
 import { AudioEngine } from "../features/audio/audioEngine";
 import {
   buildPlayMusicSnapshot,
@@ -24,6 +24,8 @@ interface MockGainNode {
 interface MockBufferSourceNode {
   buffer: AudioBuffer | null;
   loop: boolean;
+  loopStart: number;
+  loopEnd: number;
   onended: (() => void) | null;
   connect: ReturnType<typeof vi.fn>;
   disconnect: ReturnType<typeof vi.fn>;
@@ -79,6 +81,8 @@ function createMockAudioEnvironment() {
       const source: MockBufferSourceNode = {
         buffer: null,
         loop: false,
+        loopStart: 0,
+        loopEnd: 0,
         onended: null,
         connect: vi.fn(),
         disconnect: vi.fn(),
@@ -224,6 +228,7 @@ describe("AudioEngine Ducking, Duration Summaries & Track-Ended Notification", (
         audioBase64: null,
         durationSeconds: 180,
         cueInSeconds: 5.0,
+        cueOutSeconds: 0,
         volume: 0.75,
         isMuted: false,
         isLooping: false,
@@ -352,6 +357,7 @@ describe("Streamlined 1-Way EventLink Commands (play, restart, stop, duck, panic
           audioBase64: null,
           durationSeconds: 180,
           cueInSeconds: 0,
+          cueOutSeconds: 0,
           volume: 1.0,
           isMuted: false,
           isLooping: false,
@@ -409,5 +415,67 @@ describe("Streamlined 1-Way EventLink Commands (play, restart, stop, duck, panic
     expect(engine.isAudioBlockedByBrowser()).toBe(false);
     expect(engine.getSlotStatus(1)).toBe("playing");
     expect(createdSources).toHaveLength(1);
+  });
+
+  it("enforces hard-cut Cue Out playback duration, bounded [Cue In -> Cue Out] looping, and trackEnded emission", async () => {
+    // Arrange
+    const { createdSources } = createMockAudioEnvironment();
+    const engine = new AudioEngine();
+    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "fanfare.mp3");
+    engine.setCueIn(1, 5.0);
+    engine.setCueOut(1, 35.0);
+
+    const ended: number[] = [];
+    engine.subscribeTrackEnded((id) => ended.push(id));
+
+    // Act 1: One-shot hard cut stops cleanly at Cue Out (5s -> 35s => 30s play duration)
+    engine.play(1, 0);
+    expect(createdSources[0].start).toHaveBeenCalledWith(0, 5.0, 30.0);
+
+    createdSources[0].onended?.();
+    expect(ended).toEqual([1]);
+
+    // Act 2: Looping mode sets hardware Web Audio loop bounds [5s -> 35s]
+    engine.setLoop(1, true);
+    engine.play(1, 0);
+    expect(createdSources[1].loop).toBe(true);
+    expect(createdSources[1].loopStart).toBe(5.0);
+    expect(createdSources[1].loopEnd).toBe(35.0);
+    expect(createdSources[1].start).toHaveBeenCalledWith(0, 5.0);
+  });
+
+  it("notifies active subscriber on removeChannel and preserves subscription for future loads", async () => {
+    // Arrange
+    createMockAudioEnvironment();
+    const engine = new AudioEngine();
+    const states: DeckRuntimeState[] = [];
+    const unsubscribe = engine.subscribe(1, (s) => states.push(s));
+
+    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "first.mp3");
+    expect(states[states.length - 1]).toMatchObject({
+      hasAudio: true,
+      durationSeconds: 180
+    });
+
+    // Act 1: removeChannel notifies mounted DeckCard subscriber immediately
+    engine.removeChannel(1);
+    expect(states[states.length - 1]).toMatchObject({
+      id: 1,
+      hasAudio: false,
+      status: "idle",
+      durationSeconds: 0,
+      currentTime: 0,
+      remainingTime: 0
+    });
+
+    // Act 2: Loading a new file into the same slot still notifies the preserved subscriber
+    await engine.loadAudioBuffer(1, new ArrayBuffer(16), "second.mp3");
+    expect(states[states.length - 1]).toMatchObject({
+      id: 1,
+      hasAudio: true,
+      durationSeconds: 180
+    });
+
+    unsubscribe();
   });
 });

@@ -19,6 +19,7 @@ function openDB(): Promise<IDBDatabase> {
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("IndexedDB open blocked"));
   });
 }
 
@@ -51,10 +52,18 @@ export async function saveSlotAudio(
       };
       store.put(entry);
       tx.oncomplete = () => {
+        db.close();
         logger.debug(`Cached audio blob to IndexedDB for slot #${slotId}`);
         resolve();
       };
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (err) {
     logger.warn(`Failed to cache audio blob for slot #${slotId}`, err);
@@ -65,11 +74,29 @@ export async function getSlotAudio(slotId: number): Promise<CachedAudioEntry | n
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
+      let entry: CachedAudioEntry | null = null;
       const tx = db.transaction(STORE_NAME, "readonly");
       const store = tx.objectStore(STORE_NAME);
       const request = store.get(slotId);
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        entry = request.result || null;
+      };
+      request.onerror = () => {
+        db.close();
+        reject(request.error);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(entry);
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (err) {
     logger.warn(`Failed to read cached audio for slot #${slotId}`, err);
@@ -81,11 +108,29 @@ export async function getAllCachedAudios(): Promise<CachedAudioEntry[]> {
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
+      let entries: CachedAudioEntry[] = [];
       const tx = db.transaction(STORE_NAME, "readonly");
       const store = tx.objectStore(STORE_NAME);
       const request = store.getAll();
-      request.onsuccess = () => resolve(request.result || []);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        entries = request.result || [];
+      };
+      request.onerror = () => {
+        db.close();
+        reject(request.error);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(entries);
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (err) {
     logger.warn("Failed to retrieve cached audio entries", err);
@@ -135,10 +180,18 @@ export async function deleteSlotAudio(slotId: number): Promise<void> {
       const store = tx.objectStore(STORE_NAME);
       store.delete(slotId);
       tx.oncomplete = () => {
+        db.close();
         logger.debug(`Deleted cached audio for slot #${slotId}`);
         resolve();
       };
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (err) {
     logger.warn(`Failed to delete cached audio for slot #${slotId}`, err);
@@ -152,8 +205,18 @@ export async function clearAllSlotAudio(): Promise<void> {
       const tx = db.transaction(STORE_NAME, "readwrite");
       const store = tx.objectStore(STORE_NAME);
       store.clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (err) {
     logger.warn("Failed to clear audio cache", err);

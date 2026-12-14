@@ -1,16 +1,25 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { UploadCloud, Music, RotateCcw, AlertTriangle } from "lucide-react";
+import { Music, RotateCcw, AlertTriangle } from "lucide-react";
 import { DeckCard } from "./components/deck/DeckCard";
 import { MasterConsole } from "./components/controls/MasterConsole";
 import { audioEngine, isTauriRuntime } from "./features/audio/audioEngine";
 import { useEventLinkBridge } from "./features/eventlink/useEventLinkBridge";
 import { usePlaylistController } from "./features/playlist/usePlaylistController";
-import { DEFAULT_KEYMAPS, sortSlotsByKeymap } from "./utils/slotSorting";
+import { useCardDragReorder } from "./hooks/useCardDragReorder";
+import { DEFAULT_KEYMAPS, reorderSlots, sortSlotsByKeymap } from "./utils/slotSorting";
+import {
+  DEFAULT_SLOT_COUNT,
+  isLegacyPlaceholderLabel,
+  normalizeLoadedSlots,
+  resolveSlotDisplayLabel,
+  stripAudioExtension
+} from "./utils/slotLabel";
 import { logger } from "./utils/logger";
 import {
   saveSlotAudio,
   getSlotAudio,
   deleteSlotAudio,
+  clearAllSlotAudio,
   findAudioByFileName,
   blobToBase64,
   base64ToArrayBuffer
@@ -20,21 +29,23 @@ import {
   pickShowBundleNative,
   saveShowBundleNative
 } from "./utils/tauriShowBridge";
+import { buildStreamingPresetBlob } from "./utils/presetSerializer";
 import { DeckSlotSchema, EventPresetSchema, type DeckSlotConfig } from "./types";
 
-function generateDefaultSlots(count = 20): DeckSlotConfig[] {
+function generateDefaultSlots(count = DEFAULT_SLOT_COUNT): DeckSlotConfig[] {
   return Array.from({ length: count }, (_, index) => {
     const id = index + 1;
     return {
       id,
       keymap: DEFAULT_KEYMAPS[index] || `${id}`,
-      label: `Slot ${id}`,
+      label: "",
       fileName: null,
       filePath: null,
       fileUrl: null,
       audioBase64: null,
       durationSeconds: 0,
       cueInSeconds: 0,
+      cueOutSeconds: 0,
       volume: 1.0,
       isMuted: false,
       isLooping: false,
@@ -70,7 +81,8 @@ async function restoreAudioForSlot(
           slot.id,
           slot.filePath,
           slot.fileName || `slot_${slot.id}`,
-          slot.cueInSeconds
+          slot.cueInSeconds,
+          slot.cueOutSeconds ?? 0
         );
         return {
           durationSeconds: loaded.durationSeconds,
@@ -92,7 +104,8 @@ async function restoreAudioForSlot(
           slot.id,
           candidate,
           slot.fileName,
-          slot.cueInSeconds
+          slot.cueInSeconds,
+          slot.cueOutSeconds ?? 0
         );
         return {
           durationSeconds: loaded.durationSeconds,
@@ -103,16 +116,21 @@ async function restoreAudioForSlot(
       }
     }
 
-    // Candidate C: One-time migration from v2.1.0 IndexedDB cache into Rust disk cache
+    // Candidate C: One-time guarded migration from v2.1.0 IndexedDB cache into Rust disk cache
     try {
       const cached = await getSlotAudio(slot.id);
-      if (cached) {
+      if (
+        cached &&
+        slot.fileName &&
+        cached.fileName.toLowerCase().trim() === slot.fileName.toLowerCase().trim()
+      ) {
         const arrayBuf = await cached.blob.arrayBuffer();
         const loaded = await audioEngine.loadAudioBuffer(
           slot.id,
           arrayBuf,
           cached.fileName
         );
+        await deleteSlotAudio(slot.id);
         return {
           durationSeconds: loaded.durationSeconds,
           filePath: loaded.cachedPath || slot.filePath
@@ -165,18 +183,17 @@ export const App: React.FC = () => {
             .filter((res): res is { success: true; data: DeckSlotConfig } => res.success)
             .map((res) => res.data);
           if (validated.length > 0) {
-            return validated;
+            return normalizeLoadedSlots(validated, DEFAULT_SLOT_COUNT);
           }
         }
       }
     } catch {
       // Fallback
     }
-    return generateDefaultSlots(20);
+    return generateDefaultSlots(DEFAULT_SLOT_COUNT);
   });
 
   const [activeCount, setActiveCount] = useState(0);
-  const [isWindowDragOver, setIsWindowDragOver] = useState(false);
   const [batchLoadingProgress, setBatchLoadingProgress] = useState<{
     current: number;
     total: number;
@@ -194,8 +211,9 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const dragCounterRef = useRef(0);
   const relinkAudioInputRef = useRef<HTMLInputElement>(null);
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
 
   const playlist = usePlaylistController({
     slots,
@@ -217,6 +235,12 @@ export const App: React.FC = () => {
     setSlots((prev) => sortSlotsByKeymap(prev));
     logger.info("Slots sorted by keymap order");
   }, []);
+
+  const handleReorderSlots = useCallback((sourceSlotId: number, targetSlotId: number) => {
+    setSlots((prev) => reorderSlots(prev, sourceSlotId, targetSlotId));
+  }, []);
+
+  const cardDrag = useCardDragReorder(handleReorderSlots);
 
   // Sync slots to localStorage (always strip audioBase64 to prevent RAM/storage bloat)
   useEffect(() => {
@@ -255,6 +279,7 @@ export const App: React.FC = () => {
       // Sync engine parameters
       slots.forEach((s) => {
         audioEngine.setCueIn(s.id, s.cueInSeconds);
+        audioEngine.setCueOut(s.id, s.cueOutSeconds ?? 0);
         audioEngine.setVolume(s.id, s.volume);
         audioEngine.setLoop(s.id, s.isLooping);
         if (s.isMuted) {
@@ -277,6 +302,7 @@ export const App: React.FC = () => {
                 s.id === slot.id
                   ? {
                       ...s,
+                      label: resolveSlotDisplayLabel(s),
                       durationSeconds: restored.durationSeconds,
                       filePath: restored.filePath ?? s.filePath,
                       audioBase64: null
@@ -324,6 +350,9 @@ export const App: React.FC = () => {
     if (updated.cueInSeconds !== undefined) {
       audioEngine.setCueIn(slotId, updated.cueInSeconds);
     }
+    if (updated.cueOutSeconds !== undefined) {
+      audioEngine.setCueOut(slotId, updated.cueOutSeconds);
+    }
     if (updated.volume !== undefined) {
       audioEngine.setVolume(slotId, updated.volume);
     }
@@ -340,13 +369,14 @@ export const App: React.FC = () => {
       const newSlot: DeckSlotConfig = {
         id: nextId,
         keymap: nextKeymap,
-        label: `Slot ${nextId}`,
+        label: "",
         fileName: null,
         filePath: null,
         fileUrl: null,
         audioBase64: null,
         durationSeconds: 0,
         cueInSeconds: 0,
+        cueOutSeconds: 0,
         volume: 1.0,
         isMuted: false,
         isLooping: false,
@@ -357,20 +387,55 @@ export const App: React.FC = () => {
     });
   };
 
-  // Delete a slot
-  const handleDeleteSlot = async (slotId: number) => {
+  // Unload audio from a slot while preserving slot position and hotkey
+  const handleUnloadSlotAudio = (slotId: number) => {
     playlist.removeDeletedSlotFromPlaylist(slotId);
     audioEngine.stop(slotId, 0);
     audioEngine.removeChannel(slotId);
-    await deleteSlotAudio(slotId);
 
-    setSlots((prev) => {
-      if (prev.length <= 1) {
-        alert("Bàn điều khiển cần giữ lại ít nhất 1 ô bài hát.");
-        return prev;
-      }
-      return prev.filter((s) => s.id !== slotId);
-    });
+    setSlots((prev) =>
+      prev.map((s) =>
+        s.id === slotId
+          ? {
+              ...s,
+              label: "",
+              fileName: null,
+              filePath: null,
+              fileUrl: null,
+              audioBase64: null,
+              durationSeconds: 0,
+              cueInSeconds: 0,
+              cueOutSeconds: 0,
+              volume: 1.0,
+              isMuted: false,
+              isLooping: false,
+              color: "slate"
+            }
+          : s
+      )
+    );
+
+    void deleteSlotAudio(slotId).catch((err) =>
+      logger.warn(`Failed to delete cached audio for slot #${slotId}`, err)
+    );
+    logger.info(`Unloaded audio and reset slot #${slotId}`);
+  };
+
+  // Delete a slot
+  const handleDeleteSlot = (slotId: number) => {
+    if (slotsRef.current.length <= 1) {
+      alert("Bàn điều khiển cần giữ lại ít nhất 1 ô bài hát.");
+      return;
+    }
+
+    playlist.removeDeletedSlotFromPlaylist(slotId);
+    audioEngine.stop(slotId, 0);
+    audioEngine.removeChannel(slotId);
+    setSlots((prev) => prev.filter((s) => s.id !== slotId));
+
+    void deleteSlotAudio(slotId).catch((err) =>
+      logger.warn(`Failed to delete cached audio for deleted slot #${slotId}`, err)
+    );
   };
 
   // Emergency Panic Stop All (MOUSE CLICK ONLY)
@@ -435,6 +500,68 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [slots, fadeDurationMs, masterVolume, playlist]);
 
+  const createExpandedSlot = (workingSlots: DeckSlotConfig[]): DeckSlotConfig => {
+    const nextId =
+      workingSlots.length > 0 ? Math.max(...workingSlots.map((s) => s.id)) + 1 : 1;
+    const nextKeymap = DEFAULT_KEYMAPS[workingSlots.length] || "";
+    return {
+      id: nextId,
+      keymap: nextKeymap,
+      label: "",
+      fileName: null,
+      filePath: null,
+      fileUrl: null,
+      audioBase64: null,
+      durationSeconds: 0,
+      cueInSeconds: 0,
+      cueOutSeconds: 0,
+      volume: 1.0,
+      isMuted: false,
+      isLooping: false,
+      color: "slate",
+      isPinnedToMiniDeck: false
+    };
+  };
+
+  const applySlotAudioLoadResult = (
+    targetSlot: DeckSlotConfig,
+    fileName: string,
+    filePath: string | null,
+    durationSeconds: number
+  ) => {
+    const cleanLabel = stripAudioExtension(fileName);
+    setSlots((prev) => {
+      const exists = prev.some((s) => s.id === targetSlot.id);
+      if (exists) {
+        return prev.map((s) =>
+          s.id === targetSlot.id
+            ? {
+                ...s,
+                fileName,
+                filePath,
+                audioBase64: null,
+                label: cleanLabel,
+                cueOutSeconds: 0,
+                durationSeconds
+              }
+            : s
+        );
+      }
+      return [
+        ...prev,
+        {
+          ...targetSlot,
+          fileName,
+          filePath,
+          audioBase64: null,
+          label: cleanLabel,
+          cueOutSeconds: 0,
+          durationSeconds
+        }
+      ];
+    });
+  };
+
   /**
    * Batch Loads Multiple Audio Files into Slots with AUTO-EXPANSION
    * 1. Smart Relink: Matches dropped files to existing preset slots with matching fileName/label
@@ -455,24 +582,28 @@ export const App: React.FC = () => {
     const useIndexedDb = audioEngine.getBackendMode() === "web-audio";
     logger.info(`Bắt đầu xử lý ${audioFiles.length} file âm thanh`);
 
+    const currentSlots = slotsRef.current;
     const unmatchedFiles: File[] = [];
     const matchedSlotIds = new Set<number>();
     let relinkCount = 0;
 
-    // Step 1: Smart Relinking against existing preset slots
+    // Step 1: Smart Relinking only when caller drops into window/missing-relink (never overwrite explicit single-card pick!)
+    const allowRelink = startSlotIndex === 0 && audioFiles.length > 1;
     for (let i = 0; i < audioFiles.length; i++) {
       const file = audioFiles[i];
       const fileNameLower = file.name.toLowerCase();
-      const cleanBaseName = file.name.replace(/\.[^/.]+$/, "").toLowerCase();
+      const cleanBaseName = stripAudioExtension(file.name).toLowerCase();
       const filePath = (file as unknown as { path?: string }).path || null;
 
-      const targetSlot = slots.find(
-        (s) =>
-          !matchedSlotIds.has(s.id) &&
-          s.fileName &&
-          (s.fileName.toLowerCase() === fileNameLower ||
-            s.label.toLowerCase() === cleanBaseName)
-      );
+      const targetSlot = allowRelink
+        ? currentSlots.find(
+            (s) =>
+              !matchedSlotIds.has(s.id) &&
+              s.fileName &&
+              (s.fileName.toLowerCase() === fileNameLower ||
+                s.label.toLowerCase() === cleanBaseName)
+          )
+        : undefined;
 
       if (targetSlot) {
         matchedSlotIds.add(targetSlot.id);
@@ -480,7 +611,7 @@ export const App: React.FC = () => {
         setBatchLoadingProgress({
           current: i + 1,
           total: audioFiles.length,
-          fileName: `Khớp nhạc: ${targetSlot.label}`
+          fileName: `Khớp nhạc: ${resolveSlotDisplayLabel(targetSlot)}`
         });
 
         try {
@@ -496,6 +627,9 @@ export const App: React.FC = () => {
                     fileName: file.name,
                     filePath: loaded.cachedPath || filePath || s.filePath,
                     audioBase64: null,
+                    label: isLegacyPlaceholderLabel(s.label)
+                      ? stripAudioExtension(file.name)
+                      : s.label,
                     durationSeconds: loaded.durationSeconds
                   }
                 : s
@@ -509,42 +643,20 @@ export const App: React.FC = () => {
       }
     }
 
-    // Step 2: Populate remaining unmatched files sequentially (Auto-Expand slots if needed!)
+    // Step 2: Populate remaining files sequentially using functional updates (safe against stale closures)
     if (unmatchedFiles.length > 0) {
-      const workingSlots = [...slots];
+      const workingSlots = [...slotsRef.current];
 
       for (let i = 0; i < unmatchedFiles.length; i++) {
         const file = unmatchedFiles[i];
-        const cleanLabel = file.name.replace(/\.[^/.]+$/, "");
         const filePath = (file as unknown as { path?: string }).path || null;
         const targetIndex = startSlotIndex + i;
 
-        if (targetIndex >= workingSlots.length) {
-          const nextId =
-            workingSlots.length > 0
-              ? Math.max(...workingSlots.map((s) => s.id)) + 1
-              : 1;
-          const nextKeymap = DEFAULT_KEYMAPS[workingSlots.length] || "";
-          workingSlots.push({
-            id: nextId,
-            keymap: nextKeymap,
-            label: cleanLabel,
-            fileName: file.name,
-            filePath,
-            fileUrl: null,
-            audioBase64: null,
-            durationSeconds: 0,
-            cueInSeconds: 0,
-            volume: 1.0,
-            isMuted: false,
-            isLooping: false,
-            color: "slate",
-            isPinnedToMiniDeck: false
-          });
+        while (targetIndex >= workingSlots.length) {
+          workingSlots.push(createExpandedSlot(workingSlots));
         }
 
         const targetSlot = workingSlots[targetIndex];
-
         setBatchLoadingProgress({
           current: relinkCount + i + 1,
           total: audioFiles.length,
@@ -552,24 +664,21 @@ export const App: React.FC = () => {
         });
 
         try {
+          audioEngine.setCueOut(targetSlot.id, 0);
           const loaded = await audioEngine.loadAudioFile(targetSlot.id, file);
           if (useIndexedDb) {
             await saveSlotAudio(targetSlot.id, file);
           }
-          workingSlots[targetIndex] = {
-            ...targetSlot,
-            fileName: file.name,
-            filePath: loaded.cachedPath || filePath || targetSlot.filePath,
-            audioBase64: null,
-            label: targetSlot.fileName ? targetSlot.label : cleanLabel,
-            durationSeconds: loaded.durationSeconds
-          };
+          applySlotAudioLoadResult(
+            targetSlot,
+            file.name,
+            loaded.cachedPath || filePath || targetSlot.filePath,
+            loaded.durationSeconds
+          );
         } catch (err) {
           logger.error(`Lỗi khi nạp file ${file.name} cho slot #${targetSlot.id}`, err);
         }
       }
-
-      setSlots(workingSlots);
     }
 
     setBatchLoadingProgress(null);
@@ -579,8 +688,8 @@ export const App: React.FC = () => {
     }
   };
 
-  // Handle Native OS File Paths (Tauri Drag-Drop or Native File Picker) directly in Rust
-  const handleNativeDropPaths = async (paths: string[], explicitStartIdx?: number) => {
+  // Handle Native File Picker Paths directly in Rust
+  const handleLoadNativePaths = async (paths: string[], explicitStartIdx?: number) => {
     try {
       const audioExtensions = [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"];
       const audioPaths = paths.filter((p) => {
@@ -590,7 +699,7 @@ export const App: React.FC = () => {
 
       if (audioPaths.length === 0) return;
 
-      const workingSlots = [...slots];
+      const workingSlots = [...slotsRef.current];
       const firstEmptyIdx = workingSlots.findIndex((s) => !s.fileName);
       const startIdx =
         explicitStartIdx !== undefined
@@ -608,35 +717,13 @@ export const App: React.FC = () => {
       for (let i = 0; i < audioPaths.length; i++) {
         const filePath = audioPaths[i];
         const fileName = filePath.split(/[/\\]/).pop() || `Track_${i + 1}`;
-        const cleanLabel = fileName.replace(/\.[^/.]+$/, "");
         const targetIndex = startIdx + i;
 
-        if (targetIndex >= workingSlots.length) {
-          const nextId =
-            workingSlots.length > 0
-              ? Math.max(...workingSlots.map((s) => s.id)) + 1
-              : 1;
-          const nextKeymap = DEFAULT_KEYMAPS[workingSlots.length] || "";
-          workingSlots.push({
-            id: nextId,
-            keymap: nextKeymap,
-            label: cleanLabel,
-            fileName,
-            filePath,
-            fileUrl: null,
-            audioBase64: null,
-            durationSeconds: 0,
-            cueInSeconds: 0,
-            volume: 1.0,
-            isMuted: false,
-            isLooping: false,
-            color: "slate",
-            isPinnedToMiniDeck: false
-          });
+        while (targetIndex >= workingSlots.length) {
+          workingSlots.push(createExpandedSlot(workingSlots));
         }
 
         const targetSlot = workingSlots[targetIndex];
-
         setBatchLoadingProgress({
           current: i + 1,
           total: audioPaths.length,
@@ -644,30 +731,28 @@ export const App: React.FC = () => {
         });
 
         try {
+          audioEngine.setCueOut(targetSlot.id, 0);
           const loaded = await audioEngine.loadAudioPath(
             targetSlot.id,
             filePath,
             fileName,
-            targetSlot.cueInSeconds
+            targetSlot.cueInSeconds,
+            0
           );
-
-          workingSlots[targetIndex] = {
-            ...targetSlot,
+          applySlotAudioLoadResult(
+            targetSlot,
             fileName,
-            filePath: loaded.cachedPath || filePath,
-            audioBase64: null,
-            label: targetSlot.fileName ? targetSlot.label : cleanLabel,
-            durationSeconds: loaded.durationSeconds
-          };
+            loaded.cachedPath || filePath,
+            loaded.durationSeconds
+          );
         } catch (err) {
           logger.error(`Lỗi khi nạp file ${filePath}`, err);
         }
       }
 
-      setSlots(workingSlots);
       setBatchLoadingProgress(null);
     } catch (err) {
-      logger.error("Native drop handler error", err);
+      logger.error("Native file picker load error", err);
       setBatchLoadingProgress(null);
     }
   };
@@ -680,9 +765,9 @@ export const App: React.FC = () => {
       if (selectedPaths.length > 0) {
         const explicitIdx =
           startSlotId !== undefined
-            ? slots.findIndex((s) => s.id === startSlotId)
+            ? slotsRef.current.findIndex((s) => s.id === startSlotId)
             : undefined;
-        await handleNativeDropPaths(
+        await handleLoadNativePaths(
           selectedPaths,
           explicitIdx !== undefined && explicitIdx >= 0 ? explicitIdx : undefined
         );
@@ -694,73 +779,11 @@ export const App: React.FC = () => {
     }
   };
 
-  // Listen for native OS drag and drop on Tauri window
-  useEffect(() => {
-    const isTauri =
-      typeof window !== "undefined" &&
-      Boolean(
-        (window as unknown as { __TAURI_INTERNALS__?: unknown })
-          .__TAURI_INTERNALS__
-      );
-    if (!isTauri) return;
-
-    let unlisten: (() => void) | undefined;
-    async function setupTauriDrop() {
-      try {
-        const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const appWindow = getCurrentWebviewWindow();
-        unlisten = await appWindow.onDragDropEvent(async (event) => {
-          if (event.payload.type === "drop") {
-            const paths = event.payload.paths;
-            if (paths && paths.length > 0) {
-              await handleNativeDropPaths(paths);
-            }
-          }
-        });
-      } catch (err) {
-        logger.debug("Tauri drag-drop listener could not be registered", err);
-      }
-    }
-
-    setupTauriDrop();
-    return () => {
-      unlisten?.();
-    };
-  }, [slots]);
-
-  // Window Drag & Drop Listeners
-  const handleWindowDragEnter = (e: React.DragEvent) => {
-    e.preventDefault();
-    dragCounterRef.current += 1;
+  // Prevent browser/webview navigation when files are dropped onto the window
+  const preventFileNavigationDrop = (e: React.DragEvent) => {
     if (e.dataTransfer.types.includes("Files")) {
-      e.dataTransfer.dropEffect = "copy";
-      setIsWindowDragOver(true);
-    }
-  };
-
-  const handleWindowDragLeave = (e: React.DragEvent) => {
-    e.preventDefault();
-    dragCounterRef.current -= 1;
-    if (dragCounterRef.current <= 0) {
-      dragCounterRef.current = 0;
-      setIsWindowDragOver(false);
-    }
-  };
-
-  const handleWindowDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  };
-
-  const handleWindowDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    dragCounterRef.current = 0;
-    setIsWindowDragOver(false);
-
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const files = Array.from(e.dataTransfer.files);
-      const firstEmptyIdx = slots.findIndex((s) => !s.fileName);
-      await handleBatchLoadFiles(firstEmptyIdx >= 0 ? firstEmptyIdx : 0, files);
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "none";
     }
   };
 
@@ -813,54 +836,45 @@ export const App: React.FC = () => {
           return;
         } catch (tauriErr) {
           setBatchLoadingProgress(null);
+          const errorDetail =
+            tauriErr instanceof Error ? tauriErr.message : String(tauriErr);
           logger.error("Rust save_show_bundle failed", tauriErr);
-          alert("Không thể đóng gói file .pmshow. Vui lòng kiểm tra dung lượng ổ đĩa và thử lại!");
+          alert(`Không thể đóng gói file .pmshow:\n${errorDetail}`);
           return;
         }
       }
 
-      // Browser Fallback: Package audio into slots as Base64 JSON
-      const slotsWithAudio = slots.filter((s) => Boolean(s.fileName));
-      if (slotsWithAudio.length > 0) {
-        setBatchLoadingProgress({
-          current: 0,
-          total: slotsWithAudio.length,
-          fileName: "Đang đóng gói âm thanh vào Preset..."
-        });
-      }
-
-      const packagedSlots = await Promise.all(
-        slots.map(async (slot) => {
-          if (!slot.fileName) return slot;
-          try {
-            const cached = await getSlotAudio(slot.id);
-            if (cached && cached.blob) {
-              const base64 = await blobToBase64(cached.blob);
-              return { ...slot, audioBase64: base64 };
-            }
-          } catch (e) {
-            logger.warn(`Could not package audioBase64 for slot #${slot.id}`, e);
+      // Browser Fallback: package audio sequentially into a chunked Blob without hitting V8 max string limits
+      const presetBlob = await buildStreamingPresetBlob({
+        preset: {
+          version: "2.2.1",
+          eventName: cleanEventName,
+          createdAt: new Date().toISOString(),
+          slots,
+          masterVolume,
+          fadeDurationMs,
+          exclusiveMode,
+          playlistSlotIds: playlist.playlistSlotIds,
+          playlistLoop: playlist.playlistLoop
+        },
+        loadSlotAudioBase64: async (slotId) => {
+          const cached = await getSlotAudio(slotId);
+          if (cached?.blob) {
+            return await blobToBase64(cached.blob);
           }
-          return slot;
-        })
-      );
+          return null;
+        },
+        onSlotProgress: (current, total, fileName) => {
+          setBatchLoadingProgress({
+            current,
+            total,
+            fileName: `Đóng gói preset (${current}/${total}): ${fileName}`
+          });
+        }
+      });
 
       setBatchLoadingProgress(null);
 
-      const presetData = {
-        version: "2.2.0",
-        eventName: cleanEventName,
-        createdAt: new Date().toISOString(),
-        slots: packagedSlots,
-        masterVolume,
-        fadeDurationMs,
-        exclusiveMode,
-        playlistSlotIds: playlist.playlistSlotIds,
-        playlistLoop: playlist.playlistLoop
-      };
-
-      const validated = EventPresetSchema.parse(presetData);
-      const jsonContent = JSON.stringify(validated, null, 2);
       const filename = `${safeName}_preset.json`;
 
       if ("showSaveFilePicker" in window) {
@@ -868,7 +882,7 @@ export const App: React.FC = () => {
           const handle = await (window as unknown as {
             showSaveFilePicker: (options: unknown) => Promise<{
               createWritable: () => Promise<{
-                write: (data: string) => Promise<void>;
+                write: (data: string | Blob) => Promise<void>;
                 close: () => Promise<void>;
               }>;
             }>;
@@ -882,7 +896,7 @@ export const App: React.FC = () => {
             ]
           });
           const writable = await handle.createWritable();
-          await writable.write(jsonContent);
+          await writable.write(presetBlob);
           await writable.close();
           logger.info(`Preset saved via showSaveFilePicker: ${filename}`);
           return;
@@ -894,8 +908,7 @@ export const App: React.FC = () => {
         }
       }
 
-      const blob = new Blob([jsonContent], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(presetBlob);
       const a = document.createElement("a");
       a.href = url;
       a.download = filename;
@@ -905,8 +918,10 @@ export const App: React.FC = () => {
       setTimeout(() => URL.revokeObjectURL(url), 2000);
       logger.info(`Preset saved: ${filename}`);
     } catch (err) {
+      setBatchLoadingProgress(null);
+      const errorDetail = err instanceof Error ? err.message : String(err);
       logger.error("Preset saving error", err);
-      alert("Không thể lưu cấu hình preset. Vui lòng thử lại!");
+      alert(`Không thể lưu cấu hình preset:\n${errorDetail}`);
     }
   };
 
@@ -957,13 +972,15 @@ export const App: React.FC = () => {
               slot.id,
               targetPath,
               slot.fileName,
-              slot.cueInSeconds
+              slot.cueInSeconds,
+              slot.cueOutSeconds ?? 0
             );
 
             const idx = updatedSlots.findIndex((s) => s.id === slot.id);
             if (idx !== -1) {
               updatedSlots[idx] = {
                 ...updatedSlots[idx],
+                label: resolveSlotDisplayLabel(updatedSlots[idx]),
                 filePath: loaded.cachedPath || targetPath,
                 audioBase64: null,
                 durationSeconds: loaded.durationSeconds
@@ -995,9 +1012,10 @@ export const App: React.FC = () => {
     try {
       const parsed = EventPresetSchema.parse(rawJson);
       const isRustNative = audioEngine.getBackendMode() === "rust-native";
-      const sanitizedSlots = isRustNative
+      const rawSanitizedSlots = isRustNative
         ? parsed.slots.map((s) => ({ ...s, audioBase64: null }))
         : parsed.slots;
+      const sanitizedSlots = normalizeLoadedSlots(rawSanitizedSlots, rawSanitizedSlots.length);
 
       audioEngine.resetAllChannels();
       setEventName(parsed.eventName);
@@ -1014,6 +1032,7 @@ export const App: React.FC = () => {
         audioEngine.setVolume(s.id, s.volume);
         audioEngine.setLoop(s.id, s.isLooping);
         audioEngine.setCueIn(s.id, s.cueInSeconds);
+        audioEngine.setCueOut(s.id, s.cueOutSeconds ?? 0);
         audioEngine.setMute(s.id, s.isMuted);
       });
 
@@ -1212,12 +1231,13 @@ export const App: React.FC = () => {
       audioEngine.resetAllChannels();
       audioEngine.setDuckRatio(1.0, 0);
 
-      // 2. Clear localStorage session cache
+      // 2. Clear localStorage & legacy IndexedDB session cache
       localStorage.removeItem("playmusic_session_slots");
       localStorage.removeItem("playmusic_session_event");
+      await clearAllSlotAudio();
 
-      // 4. Reset slots to fresh default 20 slots
-      const freshSlots = generateDefaultSlots(20);
+      // 4. Reset slots to fresh default 10 slots
+      const freshSlots = generateDefaultSlots(DEFAULT_SLOT_COUNT);
       setSlots(freshSlots);
       playlist.resetPlaylistAll();
       setEventName("Show mới");
@@ -1239,33 +1259,37 @@ export const App: React.FC = () => {
     .filter((s): s is DeckSlotConfig => Boolean(s))
     .map((s) => ({
       id: s.id,
-      label: s.label || (s.fileName ? s.fileName.replace(/\.[^/.]+$/, "") : `Slot ${s.id}`),
+      label: resolveSlotDisplayLabel(s) || `Phím ${s.keymap || s.id}`,
       keymap: s.keymap,
       hasAudio: Boolean(s.fileName)
     }));
-  const loadedSlotsCount = slots.filter((s) => Boolean(s.fileName)).length;
-  const hasAnyLoadedAudio = loadedSlotsCount > 0;
+  const hasAnyLoadedAudio = slots.some((s) => Boolean(s.fileName));
+  const draggingSlot =
+    cardDrag.dragState.draggingSlotId !== null
+      ? slotByIdMap.get(cardDrag.dragState.draggingSlotId) ?? null
+      : null;
 
   return (
     <div
-      onDragEnter={handleWindowDragEnter}
-      onDragLeave={handleWindowDragLeave}
-      onDragOver={handleWindowDragOver}
-      onDrop={handleWindowDrop}
+      onDragOver={preventFileNavigationDrop}
+      onDrop={preventFileNavigationDrop}
       className="relative flex flex-col h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden font-sans select-none"
     >
-      {/* Global Drag & Drop Overlay */}
-      {isWindowDragOver && (
-        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-slate-950/90 backdrop-blur-md border-4 border-dashed border-blue-500 m-3 rounded-2xl pointer-events-none animate-in fade-in duration-150">
-          <div className="w-20 h-20 rounded-full bg-blue-600/20 flex items-center justify-center text-blue-400 mb-4">
-            <UploadCloud className="w-10 h-10" />
-          </div>
-          <h2 className="text-xl font-black uppercase tracking-wider text-white mb-2">
-            Thả các file audio vào đây
-          </h2>
-          <p className="text-sm text-slate-300 max-w-md text-center">
-            Hệ thống sẽ tự động khớp các bài nhạc vào các ô đã có trong Preset, hoặc tự động mở rộng thêm ô mới nếu số lượng file vượt quá số ô hiện tại!
-          </p>
+      {/* Floating Card Drag Ghost Pill */}
+      {draggingSlot && (
+        <div
+          className="pointer-events-none fixed z-50 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/95 border border-cyan-400/70 shadow-2xl text-xs font-semibold text-slate-100 backdrop-blur-sm max-w-[240px]"
+          style={{
+            left: cardDrag.dragState.pointerX + 14,
+            top: cardDrag.dragState.pointerY + 14
+          }}
+        >
+          <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono font-bold text-cyan-300 flex-shrink-0">
+            {draggingSlot.keymap}
+          </span>
+          <span className="truncate">
+            {resolveSlotDisplayLabel(draggingSlot) || "Trống"}
+          </span>
         </div>
       )}
       {/* Batch Loading Progress Toast */}
@@ -1323,9 +1347,6 @@ export const App: React.FC = () => {
               <h1 className="text-sm font-black tracking-wider uppercase bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
                 PlayMusic Pro
               </h1>
-              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold tracking-wider uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
-                v2.2 · RUST
-              </span>
             </div>
             <p className="text-[10px] text-slate-500 font-mono tracking-tight">
               RUST STREAMING AUDIO &amp; EVENTLINK WORKSTATION
@@ -1352,7 +1373,10 @@ export const App: React.FC = () => {
       <div className="flex flex-1 overflow-hidden min-h-0 min-w-0">
         {/* Left/Center Launchpad Grid: Option A Container Query auto-responsive (1 to 5 cols) */}
         <main className="launchpad-container flex-1 p-2.5 sm:p-3 overflow-y-auto min-h-0 min-w-0">
-          <div className="launchpad-grid max-w-[1920px] mx-auto">
+          <div
+            onClickCapture={cardDrag.handleClickCapture}
+            className="launchpad-grid max-w-[1920px] mx-auto"
+          >
             {slots.map((slot) => (
               <DeckCard
                 key={`${sessionKey}-${slot.id}`}
@@ -1362,15 +1386,19 @@ export const App: React.FC = () => {
                 isPlaylistCurrent={
                   playlist.isPlaylistActive && playlist.activePlaylistSlotId === slot.id
                 }
+                isDragging={cardDrag.dragState.draggingSlotId === slot.id}
+                isDragOver={cardDrag.dragState.dragOverSlotId === slot.id}
+                onCardPointerDown={cardDrag.handleCardPointerDown}
                 onTogglePlaylist={() => playlist.toggleSlotInPlaylist(slot.id)}
                 onTriggerPlay={playlist.notifyManualSlotTrigger}
                 onTriggerStop={playlist.notifyManualSlotStop}
                 onUpdateConfig={(updated) => handleUpdateSlot(slot.id, updated)}
-                onBatchDropFiles={(startId, files) => {
+                onLoadFiles={(startId, files) => {
                   const idx = slots.findIndex((s) => s.id === startId);
                   handleBatchLoadFiles(idx >= 0 ? idx : 0, files);
                 }}
                 onTriggerNativePickFiles={(startId) => handleTriggerNativePickFiles(startId)}
+                onUnloadAudio={handleUnloadSlotAudio}
                 onDeleteSlot={handleDeleteSlot}
               />
             ))}
@@ -1385,7 +1413,6 @@ export const App: React.FC = () => {
           onFadeDurationChange={setFadeDurationMs}
           activeCount={activeCount}
           totalSlots={slots.length}
-          loadedSlotsCount={loadedSlotsCount}
           exclusiveMode={exclusiveMode}
           onToggleExclusiveMode={handleToggleExclusiveMode}
           onPanicStop={handlePanicStop}
@@ -1440,7 +1467,7 @@ export const App: React.FC = () => {
                   Tạo Show mới?
                 </h3>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Thao tác này sẽ dừng toàn bộ âm thanh, dọn sạch dữ liệu bài hát và khôi phục về <span className="text-slate-200 font-semibold">20 ô trống mặc định</span> để bạn setup kịch bản cho show tiếp theo.
+                  Thao tác này sẽ dừng toàn bộ âm thanh, dọn sạch dữ liệu bài hát và khôi phục về <span className="text-slate-200 font-semibold">{DEFAULT_SLOT_COUNT} ô trống mặc định</span> để bạn setup kịch bản cho show tiếp theo.
                 </p>
               </div>
             </div>

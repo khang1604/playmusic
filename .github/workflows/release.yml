@@ -70,8 +70,9 @@ jobs:
             **PlayMusic Pro ${{ github.ref_name }}** — Cài song song hoàn toàn độc lập với PlayMusic 2.0 ổn định (`com.playmusic.pro` / `playmusic-pro`, không ghi đè app cũ hay dữ liệu cũ).
 
             ### Điểm mới nổi bật
-            - **Rust Native Streaming Audio Engine (`symphonia` + `cpal` + `ringbuf`):** Giải mã 1.5s pre-buffer + stream từ disk cache (~110–160 MB RAM cho 20–30 bài), chạy mượt cùng LEDStage trên máy 8 GB RAM.
-            - **Định dạng Show `.pmshow` 1 file duy nhất:** Gửi qua Zalo/Drive nhẹ hơn ~33%, hỗ trợ mở ngược toàn bộ file `.json` cũ của PlayMusic 2.0.
-            - **Tự động kết nối LEDStage qua EventLink (`127.0.0.1:45720`).**
+            - **Giao diện gọn 10 thẻ & kéo thả sắp xếp card mượt mà:** Bỏ ID `#N` / nút Upload thừa (bấm trực tiếp phím số để chọn nhạc), ẩn thẻ LEDStage & nhãn thừa, hỗ trợ kéo thả đổi vị trí card trực tiếp không cần tải lại file.
+            - **Cue Out ngắt cứng 0ms & `"Gỡ bài nhạc"` tức thì:** Đưa `Cue In` / `Cue Out` vào modal Cài đặt kèm chấm màu nhận diện rõ ràng; sửa triệt để các lỗi tên bài tự biến thành `"Slot 1"`.
+            - **Gia cố lưu Show 35+ bài (`.pmshow` ZIP64 & Web Blob tuần tự):** Nâng giới hạn gói `.pmshow` lên `4 GiB` (tự động ZIP64 khi `>= 2 GiB`), báo chi tiết lỗi từ Rust, và đóng gói từng bài tuần tự trên Web Browser không bị tràn chuỗi V8.
+            - **Sửa ổn định lõi Rust Audio & EventLink:** Hỗ trợ loop đúng khoảng `[Cue In -> Cue Out]` trong mixer và chặn URI scheme không hợp lệ ở EventLink host sanitizer.
           releaseDraft: false
           prerelease: false

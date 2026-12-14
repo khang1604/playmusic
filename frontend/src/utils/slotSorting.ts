@@ -59,3 +59,24 @@ export function compareSlotsByKeymap(a: DeckSlotConfig, b: DeckSlotConfig): numb
 export function sortSlotsByKeymap(slots: DeckSlotConfig[]): DeckSlotConfig[] {
   return [...slots].sort(compareSlotsByKeymap);
 }
+
+/**
+ * Reorders slots by moving `sourceSlotId` to the position currently occupied by `targetSlotId`.
+ * Preserves all slot IDs, keymaps, audio references, and playlist IDs.
+ */
+export function reorderSlots<T extends { id: number }>(
+  slots: readonly T[],
+  sourceSlotId: number,
+  targetSlotId: number
+): T[] {
+  if (sourceSlotId === targetSlotId) return [...slots];
+
+  const fromIndex = slots.findIndex((s) => s.id === sourceSlotId);
+  const toIndex = slots.findIndex((s) => s.id === targetSlotId);
+  if (fromIndex < 0 || toIndex < 0) return [...slots];
+
+  const next = [...slots];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}

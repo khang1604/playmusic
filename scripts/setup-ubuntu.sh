@@ -62,37 +62,35 @@ apt-get install -y \
 echo "[*] Ensuring user '${REAL_USER}' is in the 'audio' group..."
 usermod -aG audio "$REAL_USER" || true
 
-# Register Desktop Entry & Application Icons if they exist
+# Register Desktop Entry & Application Icons if they exist (isolated as playmusic-pro so v2.0 stays untouched)
 LOGO_SRC="$(dirname "$0")/../frontend/public/logo.svg"
 if [ -f "$LOGO_SRC" ]; then
-  echo "[*] Installing system application icons..."
-  cp "$LOGO_SRC" /usr/share/pixmaps/playmusic.svg || true
-  cp "$LOGO_SRC" /usr/share/pixmaps/play-music.svg || true
+  echo "[*] Installing PlayMusic Pro system application icons..."
+  cp "$LOGO_SRC" /usr/share/pixmaps/playmusic-pro.svg || true
   mkdir -p /usr/share/icons/hicolor/scalable/apps
-  cp "$LOGO_SRC" /usr/share/icons/hicolor/scalable/apps/playmusic.svg || true
-  cp "$LOGO_SRC" /usr/share/icons/hicolor/scalable/apps/play-music.svg || true
+  cp "$LOGO_SRC" /usr/share/icons/hicolor/scalable/apps/playmusic-pro.svg || true
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 fi
 
 DESKTOP_SRC="$(dirname "$0")/playmusic.desktop"
 if [ -f "$DESKTOP_SRC" ]; then
-  echo "[*] Installing desktop shortcut..."
-  cp "$DESKTOP_SRC" /usr/share/applications/
-  chmod +x /usr/share/applications/playmusic.desktop
+  echo "[*] Installing PlayMusic Pro desktop shortcut..."
+  cp "$DESKTOP_SRC" /usr/share/applications/playmusic-pro.desktop
+  chmod +x /usr/share/applications/playmusic-pro.desktop
   update-desktop-database || true
 
   # Copy to user Desktop if exists
   if [ -d "${USER_HOME}/Desktop" ]; then
-    cp "$DESKTOP_SRC" "${USER_HOME}/Desktop/"
-    chown "${REAL_USER}:${REAL_USER}" "${USER_HOME}/Desktop/playmusic.desktop"
-    chmod +x "${USER_HOME}/Desktop/playmusic.desktop"
+    cp "$DESKTOP_SRC" "${USER_HOME}/Desktop/playmusic-pro.desktop"
+    chown "${REAL_USER}:${REAL_USER}" "${USER_HOME}/Desktop/playmusic-pro.desktop"
+    chmod +x "${USER_HOME}/Desktop/playmusic-pro.desktop"
     # Allow launching on GNOME
-    sudo -u "$REAL_USER" gio set "${USER_HOME}/Desktop/playmusic.desktop" metadata::trusted true 2>/dev/null || true
+    sudo -u "$REAL_USER" gio set "${USER_HOME}/Desktop/playmusic-pro.desktop" metadata::trusted true 2>/dev/null || true
   fi
 fi
 
 echo "============================================================"
 echo " [SUCCESS] Ubuntu setup completed successfully!"
-echo " You can now install PlayMusic via: sudo apt install ./playmusic.deb"
-echo " Or run the AppImage: chmod +x playmusic.AppImage && ./playmusic.AppImage"
+echo " You can now install PlayMusic Pro via: sudo apt install ./PlayMusic*pro*.deb"
+echo " Or run the AppImage: chmod +x PlayMusic*.AppImage && ./PlayMusic*.AppImage"
 echo "============================================================"

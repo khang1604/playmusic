@@ -25,9 +25,36 @@ const DECODER_IDLE_SLEEP_MS: u64 = 4;
 pub struct PrebufferedTrack {
     pub duration_seconds: f64,
     pub cue_in_seconds: f64,
+    pub cue_out_seconds: f64,
     pub prebuffer_pcm: Arc<Vec<f32>>,
     pub prebuffer_end_seconds: f64,
     pub reached_eof: bool,
+}
+
+/// Resolves the effective playback end timestamp (seconds from track start).
+/// Returns `cue_out` when `cue_out > cue_in + 0.01` and within duration; otherwise `duration_seconds`.
+pub fn resolve_effective_end(duration_seconds: f64, cue_in: f64, cue_out: f64) -> f64 {
+    let safe_dur = if duration_seconds.is_finite() && duration_seconds > 0.0 {
+        duration_seconds
+    } else {
+        0.0
+    };
+    let safe_in = if cue_in.is_finite() && cue_in > 0.0 {
+        cue_in
+    } else {
+        0.0
+    };
+    let safe_out = if cue_out.is_finite() && cue_out > 0.0 {
+        cue_out
+    } else {
+        0.0
+    };
+
+    if safe_out > safe_in + 0.01 && (safe_dur <= 0.0 || safe_out < safe_dur) {
+        safe_out
+    } else {
+        safe_dur
+    }
 }
 
 pub struct OpenedMedia {
@@ -271,10 +298,11 @@ fn seek_to_seconds(media: &mut OpenedMedia, target_seconds: f64) -> f64 {
 }
 
 /// Probes duration and decodes only a short 1.5s stereo PCM prebuffer starting at
-/// `cue_in_seconds` (~576 KB at 48 kHz) so keypress playback begins in <1ms.
+/// `cue_in_seconds` (~576 KB at 48 kHz) clamped by `cue_out_seconds` so keypress playback begins in <1ms.
 pub fn probe_and_prebuffer(
     path: &Path,
     cue_in_seconds: f64,
+    cue_out_seconds: f64,
     target_sample_rate: u32,
 ) -> Result<PrebufferedTrack, String> {
     let mut media = open_media_reader(path)?;
@@ -287,11 +315,22 @@ pub fn probe_and_prebuffer(
         None => scan_packet_duration_seconds(path)?,
     };
 
-    let safe_cue = if duration_seconds > 0.0 && cue_in_seconds >= duration_seconds {
+    let raw_cue = if cue_in_seconds.is_finite() {
+        cue_in_seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_cue = if duration_seconds > 0.0 && raw_cue >= duration_seconds {
         0.0
     } else {
-        cue_in_seconds.max(0.0)
+        raw_cue
     };
+
+    let effective_end = resolve_effective_end(duration_seconds, safe_cue, cue_out_seconds);
+    let has_active_cue_out = cue_out_seconds.is_finite()
+        && cue_out_seconds > safe_cue + 0.01
+        && (duration_seconds <= 0.0 || cue_out_seconds < duration_seconds);
+    let normalized_cue_out = if has_active_cue_out { effective_end } else { 0.0 };
 
     let landed_seconds = seek_to_seconds(&mut media, safe_cue);
     let mut skip_output_frames = if safe_cue > landed_seconds + 0.01 {
@@ -300,7 +339,14 @@ pub fn probe_and_prebuffer(
         0
     };
 
-    let target_frames = (PREBUFFER_SECONDS * target_sample_rate as f64).round() as usize;
+    let default_target_frames = (PREBUFFER_SECONDS * target_sample_rate as f64).round() as usize;
+    let max_segment_frames =
+        ((effective_end - safe_cue).max(0.0) * target_sample_rate as f64).round() as usize;
+    let target_frames = if has_active_cue_out {
+        default_target_frames.min(max_segment_frames)
+    } else {
+        default_target_frames
+    };
     let target_samples = target_frames * 2;
     let mut prebuffer = Vec::with_capacity(target_samples);
     let mut resampler = StereoResampler::new(media.sample_rate, target_sample_rate);
@@ -368,12 +414,17 @@ pub fn probe_and_prebuffer(
         prebuffer.extend_from_slice(&slice[..take_n]);
     }
 
+    if has_active_cue_out && (prebuffer.len() / 2) >= max_segment_frames {
+        reached_eof = true;
+    }
+
     let decoded_frames = prebuffer.len() / 2;
     let prebuffer_end_seconds = safe_cue + (decoded_frames as f64 / target_sample_rate as f64);
 
     Ok(PrebufferedTrack {
         duration_seconds,
         cue_in_seconds: safe_cue,
+        cue_out_seconds: normalized_cue_out,
         prebuffer_pcm: Arc::new(prebuffer),
         prebuffer_end_seconds,
         reached_eof,
@@ -400,11 +451,13 @@ fn push_all_with_cancel(
 }
 
 /// Spawns a background streaming decoder feeding a lock-free ring buffer.
-/// The thread and ring buffer exist ONLY while a track is actively playing.
+/// Stops accurately at `cue_out_seconds` (if set) and loops back to `cue_in_seconds`.
 pub fn spawn_stream_decoder(
     slot_id: u32,
     path: PathBuf,
     start_seconds: f64,
+    cue_in_seconds: f64,
+    cue_out_seconds: f64,
     is_looping: Arc<AtomicBool>,
     target_sample_rate: u32,
     cancel: Arc<AtomicBool>,
@@ -418,7 +471,17 @@ pub fn spawn_stream_decoder(
             return;
         };
 
-        let mut current_start = start_seconds.max(0.0);
+        let safe_cue_in = if cue_in_seconds.is_finite() {
+            cue_in_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let has_cue_out = cue_out_seconds.is_finite() && cue_out_seconds > safe_cue_in + 0.01;
+        let mut current_start = if start_seconds.is_finite() {
+            start_seconds.max(0.0)
+        } else {
+            safe_cue_in
+        };
         let mut resampler = StereoResampler::new(media.sample_rate, target_sample_rate);
         let mut stereo_scratch = Vec::new();
         let mut resampled_scratch = Vec::new();
@@ -430,81 +493,110 @@ pub fn spawn_stream_decoder(
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let landed = seek_to_seconds(&mut media, current_start);
-            resampler.reset();
-            let mut skip_output_frames = if current_start > landed + 0.01 {
-                ((current_start - landed) * target_sample_rate as f64).round() as usize
+            let max_pass_frames: Option<usize> = if has_cue_out {
+                Some(((cue_out_seconds - current_start).max(0.0) * target_sample_rate as f64).round() as usize)
             } else {
-                0
+                None
             };
+            let mut emitted_pass_frames: usize = 0;
 
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                while producer.vacant_len() < 4096 {
+            if max_pass_frames != Some(0) {
+                let landed = seek_to_seconds(&mut media, current_start);
+                resampler.reset();
+                let mut skip_output_frames = if current_start > landed + 0.01 {
+                    ((current_start - landed) * target_sample_rate as f64).round() as usize
+                } else {
+                    0
+                };
+
+                loop {
                     if cancel.load(Ordering::Acquire) {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(DECODER_IDLE_SLEEP_MS));
-                }
-
-                let packet = match media.format.next_packet() {
-                    Ok(pkt) => pkt,
-                    Err(SymphoniaError::IoError(err))
-                        if err.kind() == ErrorKind::UnexpectedEof =>
-                    {
-                        break;
+                    while producer.vacant_len() < 4096 {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(DECODER_IDLE_SLEEP_MS));
                     }
-                    Err(SymphoniaError::ResetRequired) => {
-                        media.decoder.reset();
+
+                    let packet = match media.format.next_packet() {
+                        Ok(pkt) => pkt,
+                        Err(SymphoniaError::IoError(err))
+                            if err.kind() == ErrorKind::UnexpectedEof =>
+                        {
+                            break;
+                        }
+                        Err(SymphoniaError::ResetRequired) => {
+                            media.decoder.reset();
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+
+                    if packet.track_id() != media.track_id {
                         continue;
                     }
-                    Err(_) => break,
-                };
 
-                if packet.track_id() != media.track_id {
-                    continue;
-                }
+                    let decoded = match media.decoder.decode(&packet) {
+                        Ok(buf) => buf,
+                        Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(_) => break,
+                    };
 
-                let decoded = match media.decoder.decode(&packet) {
-                    Ok(buf) => buf,
-                    Err(SymphoniaError::DecodeError(_)) => continue,
-                    Err(_) => break,
-                };
+                    let spec = *decoded.spec();
+                    let channels = spec.channels.count();
+                    let needed_frames = decoded.capacity();
+                    let spec_key = (spec.rate, channels);
+                    if sample_buf.is_none()
+                        || sample_buf_frames < needed_frames
+                        || sample_buf_key != Some(spec_key)
+                    {
+                        sample_buf = Some(SampleBuffer::<f32>::new(needed_frames as u64, spec));
+                        sample_buf_frames = needed_frames;
+                        sample_buf_key = Some(spec_key);
+                    }
+                    let sbuf = sample_buf.as_mut().unwrap();
+                    sbuf.copy_interleaved_ref(decoded);
 
-                let spec = *decoded.spec();
-                let channels = spec.channels.count();
-                let needed_frames = decoded.capacity();
-                let spec_key = (spec.rate, channels);
-                if sample_buf.is_none()
-                    || sample_buf_frames < needed_frames
-                    || sample_buf_key != Some(spec_key)
-                {
-                    sample_buf = Some(SampleBuffer::<f32>::new(needed_frames as u64, spec));
-                    sample_buf_frames = needed_frames;
-                    sample_buf_key = Some(spec_key);
-                }
-                let sbuf = sample_buf.as_mut().unwrap();
-                sbuf.copy_interleaved_ref(decoded);
+                    to_stereo_interleaved(sbuf.samples(), channels, &mut stereo_scratch);
+                    resampler.push_interleaved(&stereo_scratch, &mut resampled_scratch);
 
-                to_stereo_interleaved(sbuf.samples(), channels, &mut stereo_scratch);
-                resampler.push_interleaved(&stereo_scratch, &mut resampled_scratch);
+                    let mut slice = resampled_scratch.as_slice();
+                    if skip_output_frames > 0 {
+                        let skip_samples = (skip_output_frames * 2).min(slice.len());
+                        skip_output_frames -= skip_samples / 2;
+                        slice = &slice[skip_samples..];
+                    }
 
-                let mut slice = resampled_scratch.as_slice();
-                if skip_output_frames > 0 {
-                    let skip_samples = (skip_output_frames * 2).min(slice.len());
-                    skip_output_frames -= skip_samples / 2;
-                    slice = &slice[skip_samples..];
-                }
+                    let mut reached_cue_out = false;
+                    if let Some(limit_frames) = max_pass_frames {
+                        let remaining_frames = limit_frames.saturating_sub(emitted_pass_frames);
+                        if remaining_frames == 0 {
+                            break;
+                        }
+                        let max_samples = remaining_frames * 2;
+                        if slice.len() > max_samples {
+                            slice = &slice[..max_samples];
+                            reached_cue_out = true;
+                        }
+                        emitted_pass_frames = emitted_pass_frames.saturating_add(slice.len() / 2);
+                        if emitted_pass_frames >= limit_frames {
+                            reached_cue_out = true;
+                        }
+                    }
 
-                if !slice.is_empty() && !push_all_with_cancel(&mut producer, slice, &cancel) {
-                    return;
+                    if !slice.is_empty() && !push_all_with_cancel(&mut producer, slice, &cancel) {
+                        return;
+                    }
+                    if reached_cue_out {
+                        break;
+                    }
                 }
             }
 
             if is_looping.load(Ordering::Acquire) {
-                current_start = 0.0;
+                current_start = safe_cue_in;
                 continue 'outer;
             }
             break 'outer;
@@ -557,5 +649,13 @@ mod tests {
         let neg = seconds_to_symphonia_time(-5.0);
         assert_eq!(neg.seconds, 0);
         assert_eq!(neg.frac, 0.0);
+    }
+
+    #[test]
+    fn resolves_effective_end_safely() {
+        assert!((resolve_effective_end(180.0, 5.0, 0.0) - 180.0).abs() < 1e-6);
+        assert!((resolve_effective_end(180.0, 5.0, 120.0) - 120.0).abs() < 1e-6);
+        assert!((resolve_effective_end(180.0, 50.0, 30.0) - 180.0).abs() < 1e-6);
+        assert!((resolve_effective_end(180.0, 10.0, 220.0) - 180.0).abs() < 1e-6);
     }
 }

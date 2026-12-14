@@ -9,7 +9,12 @@ echo ============================================================
 set SCRIPT_DIR=%~dp0
 cd /d "%SCRIPT_DIR%.."
 
-echo [1/3] Building Frontend Web Bundle...
+echo [1/3] Building EventLink Protocol ^& Frontend Web Bundle...
+cd packages\eventlink-protocol\ts
+call npm install
+call npm run build
+cd ..\..\..
+
 cd frontend
 call npm install
 call npm run build

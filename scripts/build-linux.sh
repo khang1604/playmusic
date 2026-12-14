@@ -21,7 +21,11 @@ if ! command -v npm &> /dev/null; then
   fi
 fi
 
-echo "[2/3] Building Frontend Web Bundle..."
+echo "[2/3] Building EventLink Protocol & Frontend Web Bundle..."
+cd "$PROJECT_ROOT/packages/eventlink-protocol/ts"
+npm install
+npm run build
+
 cd "$PROJECT_ROOT/frontend"
 npm install
 npm run build

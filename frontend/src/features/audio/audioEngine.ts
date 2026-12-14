@@ -76,9 +76,10 @@ export class AudioEngine implements IAudioBackend {
     slotId: number,
     filePath: string,
     fileName: string,
-    cueInSeconds?: number
+    cueInSeconds?: number,
+    cueOutSeconds?: number
   ): Promise<LoadedAudioMetadata> {
-    return this.backend.loadAudioPath(slotId, filePath, fileName, cueInSeconds);
+    return this.backend.loadAudioPath(slotId, filePath, fileName, cueInSeconds, cueOutSeconds);
   }
 
   public play(slotId: number, fadeMs = 0, options?: PlayOptions): void {
@@ -143,6 +144,10 @@ export class AudioEngine implements IAudioBackend {
 
   public setCueIn(slotId: number, seconds: number): void {
     this.backend.setCueIn(slotId, seconds);
+  }
+
+  public setCueOut(slotId: number, seconds: number): void {
+    this.backend.setCueOut(slotId, seconds);
   }
 
   public setMasterVolume(volume: number): void {
