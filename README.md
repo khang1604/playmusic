@@ -10,8 +10,6 @@
 
 **PlayMusic Pro** là phần mềm chuyên dụng giúp **kỹ thuật viên âm thanh (Soundman), MC, điều phối viên sự kiện, hội nghị, nhà hát và DJ** bật nhạc nền, nhạc hiệu, tiếng vỗ tay, fanfare chỉ bằng một phím bấm.
 
-Phần mềm cài đặt **độc lập hoàn toàn** với bản PlayMusic 2.0 cũ (không làm mất hay ghi đè dữ liệu và kịch bản Show trước đây của bạn).
-
 ---
 
 ## Tính năng chính
